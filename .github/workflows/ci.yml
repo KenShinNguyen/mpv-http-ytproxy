@@ -16,16 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux links the system OpenSSL, so it gets security updates from the
-          # distro rather than from a pinned openssl-src.
           - name: linux
             os: ubuntu-latest
-            features: ""
-          # macOS has no system OpenSSL for openssl-sys to link against, so the
-          # vendored build is the supported path there.
           - name: macos
             os: macos-latest
-            features: "--features vendored-openssl"
+          - name: windows
+            os: windows-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -38,14 +34,16 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      # No --features and no system packages on any platform: the point of the
+      # rustls stack is that a bare toolchain is enough everywhere.
       - name: Build
-        run: cargo build --release --locked ${{ matrix.features }}
+        run: cargo build --release --locked
 
       - name: Test
-        run: cargo test --locked ${{ matrix.features }}
+        run: cargo test --locked
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked ${{ matrix.features }} -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       # Drives main.lua against a stubbed mpv API and the real binary. Linux
       # only: the logic is platform independent, so running it once is enough.
@@ -56,21 +54,28 @@ jobs:
           sudo apt-get install -y -qq lua5.2
           ./tests/run-lua-tests.sh
 
-      # Proves the binary actually starts and serves the proxy port on this
-      # platform, which a compile check alone does not.
+      # Proves the binary starts, mints a certificate from the CA, and serves
+      # the port on this platform -- none of which a compile check covers.
+      # bash is available on the Windows runner too, so one script covers all
+      # three.
       - name: Smoke test
         shell: bash
         run: |
           set -eux
-          openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem \
-            -days 1 -passout pass:"third-wheel" -subj "/CN=hostname.example.com"
-          ./target/release/http-ytproxy -c cert.pem -k key.pem -p 12081 &
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+            -days 1 -subj "/CN=hostname.example.com"
+          ./target/release/http-ytproxy -c cert.pem -k key.pem -p 0 \
+            --ready-file port.txt --log-level info &
           proxy=$!
-          trap 'kill $proxy' EXIT
-          for _ in $(seq 30); do
-            if curl -s -o /dev/null --max-time 2 --proxy http://127.0.0.1:12081 http://127.0.0.1:12081/; then
-              break
-            fi
-            sleep 1
-          done
+          trap 'kill $proxy 2>/dev/null || true' EXIT
+          ./target/release/http-ytproxy --await-file port.txt --await-timeout 20
+          port=$(cat port.txt)
+          echo "proxy listening on $port"
+          # A CONNECT through the proxy proves the rcgen CA mints a leaf the
+          # client accepts; the upstream fetch itself may fail on a sandboxed
+          # runner, so only the tunnel and the certificate are asserted.
+          curl -sv --max-time 15 --proxy "http://127.0.0.1:$port" \
+            --cacert cert.pem https://example.com/ 2>&1 | tee out.txt || true
+          grep -q "CONNECT tunnel established" out.txt
+          grep -q "SSL certificate verify ok" out.txt
           kill -0 $proxy

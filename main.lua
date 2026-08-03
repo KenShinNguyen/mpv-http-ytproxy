@@ -47,12 +47,17 @@ local function url_is_supported(url)
     return false
 end
 
-local function sleep(seconds)
+-- Windows has no sleep command, so the wait is delegated to the proxy binary's
+-- own --await-file mode rather than to a shell utility.
+local is_windows = package.config:sub(1, 1) == "\\"
+local binary = script_dir .. "/http-ytproxy" .. (is_windows and ".exe" or "")
+
+local function await_ready_file(timeout_seconds)
     mp.command_native({
         name = "subprocess",
         playback_only = false,
         capture_stdout = true,
-        args = {"sleep", tostring(seconds)},
+        args = {binary, "--await-file", ready_file, "--await-timeout", tostring(timeout_seconds)},
     })
 end
 
@@ -74,7 +79,7 @@ local function launch()
     os.remove(ready_file)
 
     local args = {
-        script_dir .. "/http-ytproxy",
+        binary,
         "-c", script_dir .. "/cert.pem",
         "-k", script_dir .. "/key.pem",
         "-r", tostring(opts["chunk-size"]),
@@ -99,15 +104,12 @@ local function launch()
 
     -- Pointing mpv at the port before it is listening is what produced
     -- sporadic "Connection refused" on the first file.
-    for _ = 1, 40 do
-        local port = read_ready_port()
-        if port then
-            return port
-        end
-        sleep(0.05)
+    await_ready_file(5)
+    local port = read_ready_port()
+    if not port then
+        msg.error("http-ytproxy did not report a port within 5s")
     end
-    msg.error("http-ytproxy did not report a port within 2s")
-    return nil
+    return port
 end
 
 local function init()
