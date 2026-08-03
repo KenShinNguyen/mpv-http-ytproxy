@@ -62,13 +62,19 @@ jobs:
         shell: bash
         run: |
           set -eux
+          # Git Bash rewrites arguments that look like absolute paths, so
+          # -subj "/CN=..." arrives as "C:/Program Files/Git/CN=...". Both
+          # variables are inert on Linux and macOS.
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          bin=./target/release/http-ytproxy
+          [ -x "$bin" ] || bin="$bin.exe"
           openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
             -days 1 -subj "/CN=hostname.example.com"
-          ./target/release/http-ytproxy -c cert.pem -k key.pem -p 0 \
+          "$bin" -c cert.pem -k key.pem -p 0 \
             --ready-file port.txt --log-level info &
           proxy=$!
           trap 'kill $proxy 2>/dev/null || true' EXIT
-          ./target/release/http-ytproxy --await-file port.txt --await-timeout 20
+          "$bin" --await-file port.txt --await-timeout 20
           port=$(cat port.txt)
           echo "proxy listening on $port"
           # A CONNECT through the proxy proves the rcgen CA mints a leaf the

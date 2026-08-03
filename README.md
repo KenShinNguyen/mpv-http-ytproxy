@@ -64,6 +64,16 @@ The key must be **unencrypted** (`-nodes`): rustls parses the PEM directly and
 has no passphrase support. The CA only ever signs certificates for this
 machine's own mpv, so it carries no trust beyond this install.
 
+Running that `openssl` line from Git Bash on Windows needs one extra step —
+Git Bash rewrites `/CN=...` into a Windows path and openssl then rejects it:
+
+```sh
+MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:4096 -nodes \
+  -keyout key.pem -out cert.pem -days 3650 -subj "/CN=hostname.example.com"
+```
+
+`install.ps1` is unaffected, since PowerShell does no such rewriting.
+
 ## Usage
 
 Just play a YouTube URL. To disable the script for a single run:
