@@ -3,6 +3,7 @@ set -eux
 
 # clone repo
 git clone https://github.com/spvkgn/mpv-http-ytproxy.git
+cd mpv-http-ytproxy
 
 # install Rust toolchain and build
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
