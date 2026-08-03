@@ -27,16 +27,19 @@ opened.
 
 That clones the repo, installs a Rust toolchain, builds the release binary,
 copies it together with `main.lua` into `~/.config/mpv/scripts/http-ytproxy`,
-and generates the CA keypair the proxy signs with.
+and generates the CA keypair the proxy signs with. It picks the right build
+flags for Linux and macOS on its own. Set `MPV_SCRIPT_DIR` to install somewhere
+else.
 
 To build by hand instead:
 
 ```sh
-cargo build --release
+cargo build --release                              # Linux
+cargo build --release --features vendored-openssl  # macOS
 
 scriptdir=~/.config/mpv/scripts/http-ytproxy
 mkdir -p "$scriptdir"
-cp -a -t "$scriptdir" target/release/http-ytproxy main.lua
+cp target/release/http-ytproxy main.lua "$scriptdir"
 cd "$scriptdir"
 openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 3650 \
   -passout pass:"third-wheel" \
@@ -46,6 +49,41 @@ openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 3650 \
 The passphrase `third-wheel` is hardcoded in the proxy. The keypair only ever
 signs certificates for this machine's own mpv, so it carries no trust beyond
 this install.
+
+### macOS
+
+`third-wheel` depends on the `openssl` crate, so `openssl-sys` has to link a
+real OpenSSL. macOS ships LibreSSL and no OpenSSL headers, so a plain
+`cargo build` fails with:
+
+```
+Could not find directory of OpenSSL installation
+```
+
+The `vendored-openssl` feature fixes that by building a private OpenSSL from
+source and linking it statically, which needs no Homebrew at all — only the
+Xcode command line tools for a C compiler, `make`, and `perl`:
+
+```sh
+xcode-select --install
+cargo build --release --features vendored-openssl
+```
+
+If you would rather link Homebrew's OpenSSL than vendor one:
+
+```sh
+brew install openssl@3
+export OPENSSL_DIR=$(brew --prefix openssl@3)
+cargo build --release
+```
+
+Two more macOS notes:
+
+- mpv reads `~/.config/mpv`, so the install path is the same as on Linux. This
+  targets the mpv CLI; IINA does not load mpv Lua scripts this way.
+- `build.sh` prefers Homebrew's `openssl` binary for generating the keypair when
+  it is installed, because the LibreSSL at `/usr/bin/openssl` writes encrypted
+  keys with older defaults than the OpenSSL 3 the proxy reads them back with.
 
 ## Usage
 
@@ -86,6 +124,8 @@ ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+CI builds, tests, lints, and smoke-tests the proxy on both Linux and macOS.
 
 ## Credits
 
