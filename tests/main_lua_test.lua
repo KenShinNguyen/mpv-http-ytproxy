@@ -7,8 +7,11 @@ local script_opts_native = nil
 local exit_callbacks = {}
 local spawned = {}
 
+local script_directory = INSTALL
+local errors = {}
+
 local mp = {}
-mp.get_script_directory = function() return INSTALL end
+mp.get_script_directory = function() return script_directory end
 mp.get_property = function(name) return props[name] end
 mp.set_property = function(name, value) props[name] = tostring(value) end
 mp.get_property_native = function(name)
@@ -38,7 +41,7 @@ end
 package.loaded["mp"] = mp
 package.loaded["mp.msg"] = {
     warn = function(m) print("   [msg.warn] " .. m) end,
-    error = function(m) print("   [msg.error] " .. m) end,
+    error = function(m) errors[#errors + 1] = m end,
     info = function(m) print("   [msg.info] " .. m) end,
 }
 package.loaded["mp.options"] = {
@@ -75,6 +78,8 @@ local function load_script()
     props = {}
     exit_callbacks = {}
     spawned = {}
+    errors = {}
+    mp.__handler = nil
     package.loaded["main"] = nil
     dofile(INSTALL .. "/main.lua")
 end
@@ -165,6 +170,44 @@ check("a new proxy was spawned", #spawned == spawned_before + 1, "spawned=" .. #
 local second_port = (props["http-proxy"] or ""):match("(%d+)$")
 check("http-proxy repointed to the new port", second_port ~= nil and second_port ~= first_port,
       tostring(first_port) .. " -> " .. tostring(second_port))
+
+-- 9. Installed as a single .lua file instead of a script directory
+print("\n9. Single-file install fails loudly, not with a traceback")
+script_opts_native = nil
+script_directory = nil
+local ok, err = pcall(load_script)
+script_directory = INSTALL
+check("script loads without a Lua error", ok, tostring(err))
+local joined = table.concat(errors, "\n")
+check("explains the required layout", joined:find("scripts/http%-ytproxy/main%.lua") ~= nil, joined)
+check("mentions the install-dir override", joined:find("install%-dir") ~= nil, joined)
+check("registers no handler", mp.__handler == nil)
+
+-- 10. install-dir override rescues the single-file layout
+print("\n10. install-dir override works when get_script_directory is nil")
+mp.__handler = nil
+script_directory = nil
+script_opts_native = {["http-ytproxy-install-dir"] = INSTALL}
+load_script()
+script_directory = INSTALL
+check("handler registered", mp.__handler ~= nil)
+if mp.__handler then
+    fire("https://youtu.be/x")
+    check("proxy started from the override dir", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
+          tostring(props["http-proxy"]))
+end
+
+-- 11. Missing binary is named rather than silently timing out
+print("\n11. Missing files are named")
+script_opts_native = {["http-ytproxy-install-dir"] = "/nonexistent/http-ytproxy"}
+mp.__handler = nil
+load_script()
+if mp.__handler then
+    fire("https://youtu.be/x")
+    local joined2 = table.concat(errors, "\n")
+    check("names the missing path", joined2:find("/nonexistent/http%-ytproxy") ~= nil, joined2)
+    check("http-proxy left unset", props["http-proxy"] == nil, tostring(props["http-proxy"]))
+end
 
 print("")
 if failures == 0 then

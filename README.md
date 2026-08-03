@@ -47,6 +47,31 @@ Needs a Rust toolchain from [rustup](https://rustup.rs) and an `openssl` binary
 on `PATH` for the one-off keypair — Git for Windows ships one at
 `C:\Program Files\Git\usr\bin\openssl.exe`.
 
+### Layout
+
+mpv must load this as a **script directory**, because the binary and the CA sit
+beside `main.lua` and the script locates them with
+`mp.get_script_directory()`:
+
+```
+~/.config/mpv/scripts/http-ytproxy/
+├── main.lua
+├── http-ytproxy      (http-ytproxy.exe on Windows)
+├── cert.pem
+└── key.pem
+```
+
+Copying `main.lua` to `~/.config/mpv/scripts/http-ytproxy.lua` instead does not
+work: for a single-file script `mp.get_script_directory()` returns nil, so
+nothing beside it can be found. The script says so and disables itself rather
+than failing with a Lua traceback.
+
+If you must keep the flat layout, point at the assets explicitly:
+
+```sh
+mpv --script-opts=http-ytproxy-install-dir=~/.config/mpv/scripts/http-ytproxy ...
+```
+
 ### By hand
 
 ```sh
@@ -93,6 +118,7 @@ either through mpv's `http-proxy` or through a `proxy=` entry in
 | `http-ytproxy=no` | — | Disable the script entirely |
 | `http-ytproxy-chunk-size=<bytes>` | `10485760` | Range chunk size |
 | `http-ytproxy-log-level=<level>` | `warn` | Proxy log level |
+| `http-ytproxy-install-dir=<path>` | — | Where the binary and CA live, if not beside `main.lua` |
 
 ```sh
 mpv --script-opts=http-ytproxy-chunk-size=33554432 https://youtu.be/...

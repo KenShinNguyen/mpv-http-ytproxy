@@ -5,10 +5,32 @@ local msg = require 'mp.msg'
 local opts = {
     ["chunk-size"] = 10485760,
     ["log-level"] = "warn",
+    ["install-dir"] = "",
 }
 require('mp.options').read_options(opts, "http-ytproxy")
 
-local script_dir = mp.get_script_directory()
+-- mp.get_script_directory() only returns a path when mpv loaded this as a
+-- script *directory* (scripts/http-ytproxy/main.lua). Installed as a lone
+-- scripts/http-ytproxy.lua it returns nil, and the proxy binary and CA that
+-- live beside main.lua cannot be located.
+local script_dir = opts["install-dir"]
+if script_dir == "" then
+    script_dir = mp.get_script_directory()
+end
+
+if not script_dir or script_dir == "" then
+    msg.error("cannot locate the install directory, so http-ytproxy is disabled.")
+    msg.error("Install as a script directory, with the binary and CA beside main.lua:")
+    msg.error("  ~/.config/mpv/scripts/http-ytproxy/main.lua")
+    msg.error("Not as a single file:")
+    msg.error("  ~/.config/mpv/scripts/http-ytproxy.lua")
+    msg.error("Or point at the directory yourself:")
+    msg.error("  --script-opts=http-ytproxy-install-dir=/path/to/http-ytproxy")
+    -- "do return end" rather than a bare return: a return has to be the last
+    -- statement in its block, and this one is mid-chunk.
+    do return end
+end
+
 local ready_file = script_dir .. "/.ready-port"
 
 -- YouTube itself plus the front-ends that serve its media. Lua patterns, so
@@ -74,8 +96,26 @@ local function read_ready_port()
     return nil
 end
 
+local function file_exists(path)
+    local f = io.open(path, "r")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
 -- Starts the proxy and returns the port it actually bound, or nil on failure.
 local function launch()
+    -- Naming the missing file beats letting the subprocess fail silently and
+    -- reporting only that no port ever arrived.
+    for _, path in ipairs({binary, script_dir .. "/cert.pem", script_dir .. "/key.pem"}) do
+        if not file_exists(path) then
+            msg.error("missing " .. path .. " -- rerun the installer")
+            return nil
+        end
+    end
+
     os.remove(ready_file)
 
     local args = {
