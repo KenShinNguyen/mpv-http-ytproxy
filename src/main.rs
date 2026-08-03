@@ -1,13 +1,14 @@
 use argh::FromArgs;
-use third_wheel::hyper::{Request, Body};
 use third_wheel::hyper::http::HeaderValue;
 use third_wheel::hyper::service::Service;
+use third_wheel::hyper::{Body, Request};
 use third_wheel::*;
+use tracing::{debug, info, warn};
 
 /// Run a TLS mitm proxy that modifies Range header to be http_chunk_size bytes.
 #[derive(FromArgs)]
 struct StartMitm {
-    /// port to bind proxy to
+    /// port to bind proxy to, or 0 to let the OS pick a free one
     #[argh(option, short = 'p', default = "8080")]
     port: u16,
 
@@ -22,6 +23,26 @@ struct StartMitm {
     /// range header chunk
     #[argh(option, short = 'r', default = "10485760")]
     http_chunk_size: u64,
+
+    /// file to write the bound port into once the proxy is listening; callers
+    /// can watch for it instead of guessing when the port is up
+    #[argh(option)]
+    ready_file: Option<String>,
+
+    /// log level: error, warn, info, debug or trace. RUST_LOG overrides it.
+    #[argh(option, default = "\"warn\".to_string()")]
+    log_level: String,
+}
+
+/// Publish the bound port for whoever launched us.
+///
+/// Written to a temporary name and renamed, because rename is atomic: a reader
+/// polling for the file either does not see it or sees the whole port, never a
+/// half-written one.
+fn write_ready_file(path: &str, port: u16) -> std::io::Result<()> {
+    let tmp = format!("{}.tmp", path);
+    std::fs::write(&tmp, format!("{}\n", port))?;
+    std::fs::rename(&tmp, path)
 }
 
 
@@ -43,13 +64,13 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
 }
 
 fn mitm(mut req: Request<Body>, mut third_wheel: ThirdWheel, http_chunk_size: u64) -> <ThirdWheel as Service<Request<Body>>>::Future {
-    //println!("req: {}", req.uri());
+    debug!(method = %req.method(), uri = %req.uri(), "request");
     if let Some(newrange) = req
         .headers()
         .get("Range")
         .and_then(|val| widen_range(val, http_chunk_size))
     {
-        //println!("-> {:?}", newrange);
+        debug!(range = ?newrange, "widened range");
         req.headers_mut().insert("Range", newrange);
     }
     third_wheel.call(req)
@@ -58,14 +79,37 @@ fn mitm(mut req: Request<Body>, mut third_wheel: ThirdWheel, http_chunk_size: u6
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: StartMitm = argh::from_env();
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&args.log_level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+
     let ca = CertificateAuthority::load_from_pem_files_with_passphrase_on_key(
         &args.cert_file,
         &args.key_file,
         "third-wheel",
     )?;
-    let trivial_mitm = mitm_layer(move |req, tw| mitm(req, tw, args.http_chunk_size));
+    let http_chunk_size = args.http_chunk_size;
+    let trivial_mitm = mitm_layer(move |req, tw| mitm(req, tw, http_chunk_size));
     let mitm_proxy = MitmProxy::builder(trivial_mitm, ca).build();
-    let (_, mitm_proxy_fut) = mitm_proxy.bind(format!("127.0.0.1:{}", args.port).parse().unwrap());
+
+    // Port 0 asks the OS for any free port, which is why the caller learns the
+    // real one from the ready file rather than assuming the one it passed in.
+    let (bound, mitm_proxy_fut) =
+        mitm_proxy.bind(format!("127.0.0.1:{}", args.port).parse().unwrap());
+    info!(addr = %bound, chunk_size = http_chunk_size, "listening");
+
+    if let Some(path) = &args.ready_file {
+        if let Err(e) = write_ready_file(path, bound.port()) {
+            // Not fatal on its own, but whoever launched us is probably waiting
+            // on this file and will now time out instead of hanging forever.
+            warn!(path, error = %e, "could not write ready file");
+        }
+    }
+
     mitm_proxy_fut.await.unwrap();
     Ok(())
 }

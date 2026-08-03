@@ -97,35 +97,70 @@ The script stays out of the way if you already configured your own proxy —
 either through mpv's `http-proxy` or through a `proxy=` entry in
 `ytdl-raw-options`.
 
+### Script options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `http-ytproxy=no` | — | Disable the script entirely |
+| `http-ytproxy-chunk-size=<bytes>` | `10485760` | Range chunk size |
+| `http-ytproxy-log-level=<level>` | `warn` | Proxy log level |
+
+```sh
+mpv --script-opts=http-ytproxy-chunk-size=33554432 https://youtu.be/...
+```
+
+The script recognises `youtube.com`, `youtu.be`, `youtube-nocookie.com`,
+`googlevideo.com`, and the Invidious/Piped front-ends.
+
 ## Proxy options
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-p` | `8080` | Port to bind on `127.0.0.1` |
+| `-p` | `8080` | Port to bind on `127.0.0.1`; `0` lets the OS pick a free one |
 | `-c` | `cert.pem` | CA certificate |
 | `-k` | `key.pem` | CA private key |
 | `-r` | `10485760` | Chunk size in bytes |
+| `--ready-file` | — | File to write the bound port into once listening |
+| `--log-level` | `warn` | `error`, `warn`, `info`, `debug` or `trace`; `RUST_LOG` overrides |
 
 `Range` headers that cannot be widened safely are forwarded untouched: suffix
 ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
+
+The Lua script launches the proxy with `-p 0` and waits for `--ready-file`
+before pointing mpv at it, so it never collides with a port already in use and
+never sets `http-proxy` to a port that is not listening yet. If the proxy exits,
+the next file starts a fresh one.
+
+## TLS
+
+mpv is pointed at the proxy's CA with `tls-ca-file` and left verifying
+(`tls-verify=yes`), rather than having verification switched off. Every leaf
+certificate the proxy mints is signed by that CA, and while `http-proxy` is set
+all traffic goes through the proxy, so nothing else needs the system trust
+store.
+
+The CA keypair is generated locally at install time and signs certificates only
+for this machine's own mpv, so it carries no trust beyond this install.
 
 ## Caveats
 
 - The proxy only handles `CONNECT` (HTTPS). Plain-HTTP requests through it get a
   `400`.
-- `tls-verify=no` stays set for the rest of the mpv session, so it applies to
-  every stream in that session, not only YouTube.
+- `http-proxy` and the TLS settings stay set for the rest of the mpv session
+  once a supported URL has been played.
 - The proxy listens on loopback only, and it does verify upstream server
   certificates.
 
 ## Development
 
 ```sh
-cargo test
+cargo test                                # Rust unit tests
 cargo clippy --all-targets -- -D warnings
+./tests/run-lua-tests.sh                  # drives main.lua with a stubbed mpv API
 ```
 
-CI builds, tests, lints, and smoke-tests the proxy on both Linux and macOS.
+CI builds, tests, lints, and smoke-tests the proxy on Linux and macOS, and runs
+the Lua tests on Linux.
 
 ## Credits
 
