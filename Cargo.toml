@@ -18,6 +18,10 @@ vendored-openssl = ["dep:openssl", "openssl/vendored"]
 [dependencies]
 third-wheel = "0.6"
 argh = "0.1"
+# tracing already arrives through hyper; tracing-subscriber is what turns those
+# spans into output a human can read.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Not used directly. third-wheel depends on openssl, and naming it here lets
 # the feature above reach that shared dependency through feature unification.
 openssl = { version = "0.10", optional = true }

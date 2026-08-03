@@ -47,6 +47,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked ${{ matrix.features }} -- -D warnings
 
+      # Drives main.lua against a stubbed mpv API and the real binary. Linux
+      # only: the logic is platform independent, so running it once is enough.
+      - name: Lua script tests
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lua5.2
+          ./tests/run-lua-tests.sh
+
       # Proves the binary actually starts and serves the proxy port on this
       # platform, which a compile check alone does not.
       - name: Smoke test
