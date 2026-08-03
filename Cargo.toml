@@ -8,9 +8,19 @@ version = "0.1.0"
 edition = "2021"
 
 
+[features]
+# Build OpenSSL from source instead of linking a system copy. macOS ships
+# LibreSSL and no OpenSSL headers, so without this openssl-sys fails with
+# "Could not find directory of OpenSSL installation" unless Homebrew's
+# openssl@3 is installed and OPENSSL_DIR points at it.
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
+
 [dependencies]
 third-wheel = "0.6"
 argh = "0.1"
+# Not used directly. third-wheel depends on openssl, and naming it here lets
+# the feature above reach that shared dependency through feature unification.
+openssl = { version = "0.10", optional = true }
 
 [dependencies.tokio]
 version = "1"

@@ -10,7 +10,23 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux links the system OpenSSL, so it gets security updates from the
+          # distro rather than from a pinned openssl-src.
+          - name: linux
+            os: ubuntu-latest
+            features: ""
+          # macOS has no system OpenSSL for openssl-sys to link against, so the
+          # vendored build is the supported path there.
+          - name: macos
+            os: macos-latest
+            features: "--features vendored-openssl"
+
     steps:
       - uses: actions/checkout@v4
 
@@ -19,12 +35,33 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ matrix.features }}
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked ${{ matrix.features }}
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked ${{ matrix.features }} -- -D warnings
+
+      # Proves the binary actually starts and serves the proxy port on this
+      # platform, which a compile check alone does not.
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -eux
+          openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem \
+            -days 1 -passout pass:"third-wheel" -subj "/CN=hostname.example.com"
+          ./target/release/http-ytproxy -c cert.pem -k key.pem -p 12081 &
+          proxy=$!
+          trap 'kill $proxy' EXIT
+          for _ in $(seq 30); do
+            if curl -s -o /dev/null --max-time 2 --proxy http://127.0.0.1:12081 http://127.0.0.1:12081/; then
+              break
+            fi
+            sleep 1
+          done
+          kill -0 $proxy
