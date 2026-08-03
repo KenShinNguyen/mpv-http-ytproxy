@@ -1,1 +1,93 @@
 # mpv-http-ytproxy
+
+An mpv script that speeds up YouTube playback by making mpv fetch video in large
+chunks instead of many small ones.
+
+mpv requests YouTube media with small HTTP `Range` requests. YouTube throttles
+per-request, so many small requests stream far slower than a few large ones.
+This project ships a tiny TLS man-in-the-middle proxy that rewrites every
+`Range` header to ask for a fixed chunk size (10 MiB by default), plus a Lua
+script that starts the proxy and points mpv at it whenever a YouTube URL is
+opened.
+
+## How it works
+
+- `main.lua` runs on mpv's `start-file` event. If the URL looks like YouTube (or
+  an Invidious instance), it launches `http-ytproxy` once per mpv session, sets
+  `http-proxy` to the local proxy, and sets `tls-verify=no`.
+- `http-ytproxy` (`src/main.rs`) terminates TLS using a locally generated CA,
+  rewrites `bytes=<start>-<end>` into `bytes=<start>-<start+chunk>`, and
+  forwards the request upstream.
+
+## Install
+
+```sh
+./build.sh
+```
+
+That clones the repo, installs a Rust toolchain, builds the release binary,
+copies it together with `main.lua` into `~/.config/mpv/scripts/http-ytproxy`,
+and generates the CA keypair the proxy signs with.
+
+To build by hand instead:
+
+```sh
+cargo build --release
+
+scriptdir=~/.config/mpv/scripts/http-ytproxy
+mkdir -p "$scriptdir"
+cp -a -t "$scriptdir" target/release/http-ytproxy main.lua
+cd "$scriptdir"
+openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 3650 \
+  -passout pass:"third-wheel" \
+  -subj "/C=US/ST=private/L=province/O=city/CN=hostname.example.com"
+```
+
+The passphrase `third-wheel` is hardcoded in the proxy. The keypair only ever
+signs certificates for this machine's own mpv, so it carries no trust beyond
+this install.
+
+## Usage
+
+Just play a YouTube URL. To disable the script for a single run:
+
+```sh
+mpv --script-opts=http-ytproxy=no https://youtu.be/...
+```
+
+The script stays out of the way if you already configured your own proxy —
+either through mpv's `http-proxy` or through a `proxy=` entry in
+`ytdl-raw-options`.
+
+## Proxy options
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-p` | `8080` | Port to bind on `127.0.0.1` |
+| `-c` | `cert.pem` | CA certificate |
+| `-k` | `key.pem` | CA private key |
+| `-r` | `10485760` | Chunk size in bytes |
+
+`Range` headers that cannot be widened safely are forwarded untouched: suffix
+ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
+
+## Caveats
+
+- The proxy only handles `CONNECT` (HTTPS). Plain-HTTP requests through it get a
+  `400`.
+- `tls-verify=no` stays set for the rest of the mpv session, so it applies to
+  every stream in that session, not only YouTube.
+- The proxy listens on loopback only, and it does verify upstream server
+  certificates.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+## Credits
+
+Originally imported from [this gist](https://gist.github.com/ftk/253347b2c9a53bbd6087f086970106b6)
+by ftk. TLS interception is handled by [third-wheel](https://github.com/campbellC/third-wheel).

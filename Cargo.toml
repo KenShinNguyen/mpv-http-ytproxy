@@ -14,3 +14,7 @@ argh = "0.1"
 
 [dependencies.tokio]
 version = "1"
+# #[tokio::main] needs both of these. They currently arrive anyway through
+# third-wheel's own tokio features, but relying on that would break the build
+# the moment third-wheel stops enabling them.
+features = ["macros", "rt-multi-thread"]
