@@ -1,8 +1,13 @@
 use argh::FromArgs;
-use third_wheel::hyper::http::HeaderValue;
-use third_wheel::hyper::service::Service;
-use third_wheel::hyper::{Body, Request};
-use third_wheel::*;
+use hudsucker::{
+    certificate_authority::RcgenAuthority,
+    hyper::{header::HeaderValue, Request},
+    rcgen::{Issuer, KeyPair},
+    rustls::crypto::aws_lc_rs,
+    Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
+};
+use std::net::SocketAddr;
+use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 /// Run a TLS mitm proxy that modifies Range header to be http_chunk_size bytes.
@@ -16,7 +21,7 @@ struct StartMitm {
     #[argh(option, short = 'c', default = "\"cert.pem\".to_string()")]
     cert_file: String,
 
-    /// pem file for private signing key for the certificate authority
+    /// pem file for the certificate authority's unencrypted private key
     #[argh(option, short = 'k', default = "\"key.pem\".to_string()")]
     key_file: String,
 
@@ -29,22 +34,19 @@ struct StartMitm {
     #[argh(option)]
     ready_file: Option<String>,
 
+    /// block until this file exists, print nothing, and exit; lets a caller
+    /// wait for a ready file without needing a sleep command
+    #[argh(option)]
+    await_file: Option<String>,
+
+    /// how many seconds --await-file waits before giving up
+    #[argh(option, default = "5")]
+    await_timeout: u64,
+
     /// log level: error, warn, info, debug or trace. RUST_LOG overrides it.
     #[argh(option, default = "\"warn\".to_string()")]
     log_level: String,
 }
-
-/// Publish the bound port for whoever launched us.
-///
-/// Written to a temporary name and renamed, because rename is atomic: a reader
-/// polling for the file either does not see it or sees the whole port, never a
-/// half-written one.
-fn write_ready_file(path: &str, port: u16) -> std::io::Result<()> {
-    let tmp = format!("{}.tmp", path);
-    std::fs::write(&tmp, format!("{}\n", port))?;
-    std::fs::rename(&tmp, path)
-}
-
 
 /// Widen a byte range so it always reaches `http_chunk_size` bytes past its
 /// start.
@@ -63,21 +65,57 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
     HeaderValue::from_str(&newrange).ok()
 }
 
-fn mitm(mut req: Request<Body>, mut third_wheel: ThirdWheel, http_chunk_size: u64) -> <ThirdWheel as Service<Request<Body>>>::Future {
-    debug!(method = %req.method(), uri = %req.uri(), "request");
-    if let Some(newrange) = req
-        .headers()
-        .get("Range")
-        .and_then(|val| widen_range(val, http_chunk_size))
-    {
-        debug!(range = ?newrange, "widened range");
-        req.headers_mut().insert("Range", newrange);
+#[derive(Clone)]
+struct RangeWidener {
+    http_chunk_size: u64,
+}
+
+impl HttpHandler for RangeWidener {
+    async fn handle_request(
+        &mut self,
+        _ctx: &HttpContext,
+        mut req: Request<Body>,
+    ) -> RequestOrResponse {
+        debug!(method = %req.method(), uri = %req.uri(), "request");
+        if let Some(newrange) = req
+            .headers()
+            .get("Range")
+            .and_then(|val| widen_range(val, self.http_chunk_size))
+        {
+            debug!(range = ?newrange, "widened range");
+            req.headers_mut().insert("Range", newrange);
+        }
+        req.into()
     }
-    third_wheel.call(req)
+}
+
+/// Publish the bound port for whoever launched us.
+///
+/// Written to a temporary name and renamed, because rename is atomic: a reader
+/// polling for the file either does not see it or sees the whole port, never a
+/// half-written one.
+fn write_ready_file(path: &str, port: u16) -> std::io::Result<()> {
+    let tmp = format!("{}.tmp", path);
+    std::fs::write(&tmp, format!("{}\n", port))?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Wait for `path` to appear. Exists so callers with no portable sleep command
+/// -- mpv's Lua on Windows, in particular -- can still block until the proxy is
+/// listening.
+fn await_file(path: &str, timeout_secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while std::time::Instant::now() < deadline {
+        if std::fs::metadata(path).is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Error> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: StartMitm = argh::from_env();
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -87,20 +125,26 @@ async fn main() -> Result<(), Error> {
         .with_writer(std::io::stderr)
         .init();
 
-    let ca = CertificateAuthority::load_from_pem_files_with_passphrase_on_key(
-        &args.cert_file,
-        &args.key_file,
-        "third-wheel",
-    )?;
-    let http_chunk_size = args.http_chunk_size;
-    let trivial_mitm = mitm_layer(move |req, tw| mitm(req, tw, http_chunk_size));
-    let mitm_proxy = MitmProxy::builder(trivial_mitm, ca).build();
+    if let Some(path) = &args.await_file {
+        return if await_file(path, args.await_timeout) {
+            Ok(())
+        } else {
+            Err(format!("{} did not appear within {}s", path, args.await_timeout).into())
+        };
+    }
 
-    // Port 0 asks the OS for any free port, which is why the caller learns the
-    // real one from the ready file rather than assuming the one it passed in.
-    let (bound, mitm_proxy_fut) =
-        mitm_proxy.bind(format!("127.0.0.1:{}", args.port).parse().unwrap());
-    info!(addr = %bound, chunk_size = http_chunk_size, "listening");
+    let key_pem = std::fs::read_to_string(&args.key_file)?;
+    let cert_pem = std::fs::read_to_string(&args.cert_file)?;
+    let key_pair = KeyPair::from_pem(&key_pem)?;
+    let issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair)?;
+    let ca = RcgenAuthority::new(issuer, 1_000, aws_lc_rs::default_provider());
+
+    // Bind before starting the proxy so the port is already listening by the
+    // time the ready file names it. Port 0 asks the OS for any free port, which
+    // is why the caller learns the real one from that file.
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port))).await?;
+    let bound = listener.local_addr()?;
+    info!(addr = %bound, chunk_size = args.http_chunk_size, "listening");
 
     if let Some(path) = &args.ready_file {
         if let Err(e) = write_ready_file(path, bound.port()) {
@@ -110,7 +154,16 @@ async fn main() -> Result<(), Error> {
         }
     }
 
-    mitm_proxy_fut.await.unwrap();
+    let proxy = Proxy::builder()
+        .with_listener(listener)
+        .with_ca(ca)
+        .with_rustls_connector(aws_lc_rs::default_provider())
+        .with_http_handler(RangeWidener {
+            http_chunk_size: args.http_chunk_size,
+        })
+        .build()?;
+
+    proxy.start().await?;
     Ok(())
 }
 

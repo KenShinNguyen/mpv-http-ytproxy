@@ -10,16 +10,22 @@ This project ships a tiny TLS man-in-the-middle proxy that rewrites every
 script that starts the proxy and points mpv at it whenever a YouTube URL is
 opened.
 
+Built on [hudsucker](https://github.com/omjadas/hudsucker) with rustls and
+rcgen, so there is no OpenSSL anywhere in the dependency tree and a bare Rust
+toolchain is enough to build it on Linux, macOS and Windows alike.
+
 ## How it works
 
-- `main.lua` runs on mpv's `start-file` event. If the URL looks like YouTube (or
-  an Invidious instance), it launches `http-ytproxy` once per mpv session, sets
-  `http-proxy` to the local proxy, and sets `tls-verify=no`.
-- `http-ytproxy` (`src/main.rs`) terminates TLS using a locally generated CA,
+- `main.lua` runs on mpv's `start-file` event. If the URL looks like YouTube or
+  one of the front-ends that serve its media, it launches `http-ytproxy` once
+  per mpv session, points `http-proxy` at it, and trusts the proxy's CA.
+- `http-ytproxy` (`src/main.rs`) terminates TLS with a locally generated CA,
   rewrites `bytes=<start>-<end>` into `bytes=<start>-<start+chunk>`, and
   forwards the request upstream.
 
 ## Install
+
+### Linux and macOS
 
 ```sh
 ./build.sh
@@ -27,63 +33,36 @@ opened.
 
 That clones the repo, installs a Rust toolchain, builds the release binary,
 copies it together with `main.lua` into `~/.config/mpv/scripts/http-ytproxy`,
-and generates the CA keypair the proxy signs with. It picks the right build
-flags for Linux and macOS on its own. Set `MPV_SCRIPT_DIR` to install somewhere
-else.
+and generates the CA keypair the proxy signs with. Set `MPV_SCRIPT_DIR` to
+install somewhere else.
 
-To build by hand instead:
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Installs into `%APPDATA%\mpv\scripts\http-ytproxy`; override with `-ScriptDir`.
+Needs a Rust toolchain from [rustup](https://rustup.rs) and an `openssl` binary
+on `PATH` for the one-off keypair — Git for Windows ships one at
+`C:\Program Files\Git\usr\bin\openssl.exe`.
+
+### By hand
 
 ```sh
-cargo build --release                              # Linux
-cargo build --release --features vendored-openssl  # macOS
+cargo build --release
 
 scriptdir=~/.config/mpv/scripts/http-ytproxy
 mkdir -p "$scriptdir"
 cp target/release/http-ytproxy main.lua "$scriptdir"
 cd "$scriptdir"
-openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 3650 \
-  -passout pass:"third-wheel" \
-  -subj "/C=US/ST=private/L=province/O=city/CN=hostname.example.com"
+openssl req -x509 -newkey rsa:4096 -nodes -keyout key.pem -out cert.pem \
+  -days 3650 -subj "/C=US/ST=private/L=province/O=city/CN=hostname.example.com"
 ```
 
-The passphrase `third-wheel` is hardcoded in the proxy. The keypair only ever
-signs certificates for this machine's own mpv, so it carries no trust beyond
-this install.
-
-### macOS
-
-`third-wheel` depends on the `openssl` crate, so `openssl-sys` has to link a
-real OpenSSL. macOS ships LibreSSL and no OpenSSL headers, so a plain
-`cargo build` fails with:
-
-```
-Could not find directory of OpenSSL installation
-```
-
-The `vendored-openssl` feature fixes that by building a private OpenSSL from
-source and linking it statically, which needs no Homebrew at all — only the
-Xcode command line tools for a C compiler, `make`, and `perl`:
-
-```sh
-xcode-select --install
-cargo build --release --features vendored-openssl
-```
-
-If you would rather link Homebrew's OpenSSL than vendor one:
-
-```sh
-brew install openssl@3
-export OPENSSL_DIR=$(brew --prefix openssl@3)
-cargo build --release
-```
-
-Two more macOS notes:
-
-- mpv reads `~/.config/mpv`, so the install path is the same as on Linux. This
-  targets the mpv CLI; IINA does not load mpv Lua scripts this way.
-- `build.sh` prefers Homebrew's `openssl` binary for generating the keypair when
-  it is installed, because the LibreSSL at `/usr/bin/openssl` writes encrypted
-  keys with older defaults than the OpenSSL 3 the proxy reads them back with.
+The key must be **unencrypted** (`-nodes`): rustls parses the PEM directly and
+has no passphrase support. The CA only ever signs certificates for this
+machine's own mpv, so it carries no trust beyond this install.
 
 ## Usage
 
@@ -118,18 +97,23 @@ The script recognises `youtube.com`, `youtu.be`, `youtube-nocookie.com`,
 | --- | --- | --- |
 | `-p` | `8080` | Port to bind on `127.0.0.1`; `0` lets the OS pick a free one |
 | `-c` | `cert.pem` | CA certificate |
-| `-k` | `key.pem` | CA private key |
+| `-k` | `key.pem` | CA private key, unencrypted |
 | `-r` | `10485760` | Chunk size in bytes |
 | `--ready-file` | — | File to write the bound port into once listening |
+| `--await-file` | — | Block until that file exists, then exit |
+| `--await-timeout` | `5` | Seconds `--await-file` waits |
 | `--log-level` | `warn` | `error`, `warn`, `info`, `debug` or `trace`; `RUST_LOG` overrides |
 
 `Range` headers that cannot be widened safely are forwarded untouched: suffix
 ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
 
-The Lua script launches the proxy with `-p 0` and waits for `--ready-file`
-before pointing mpv at it, so it never collides with a port already in use and
-never sets `http-proxy` to a port that is not listening yet. If the proxy exits,
-the next file starts a fresh one.
+The Lua script launches the proxy with `-p 0` and waits on `--ready-file` before
+pointing mpv at it, so it never collides with a port already in use and never
+sets `http-proxy` to a port that is not listening yet. If the proxy exits, the
+next file starts a fresh one.
+
+`--await-file` exists so the script can block without a `sleep` command, which
+Windows does not have.
 
 ## TLS
 
@@ -139,17 +123,14 @@ certificate the proxy mints is signed by that CA, and while `http-proxy` is set
 all traffic goes through the proxy, so nothing else needs the system trust
 store.
 
-The CA keypair is generated locally at install time and signs certificates only
-for this machine's own mpv, so it carries no trust beyond this install.
+Upstream connections are verified against the Mozilla root set bundled by
+webpki-roots.
 
 ## Caveats
 
-- The proxy only handles `CONNECT` (HTTPS). Plain-HTTP requests through it get a
-  `400`.
 - `http-proxy` and the TLS settings stay set for the rest of the mpv session
   once a supported URL has been played.
-- The proxy listens on loopback only, and it does verify upstream server
-  certificates.
+- The proxy listens on loopback only.
 
 ## Development
 
@@ -159,10 +140,11 @@ cargo clippy --all-targets -- -D warnings
 ./tests/run-lua-tests.sh                  # drives main.lua with a stubbed mpv API
 ```
 
-CI builds, tests, lints, and smoke-tests the proxy on Linux and macOS, and runs
-the Lua tests on Linux.
+CI builds, tests, lints, and smoke-tests the proxy on Linux, macOS and Windows,
+and runs the Lua tests on Linux. The smoke test asserts that the proxy mints a
+certificate the client accepts, not merely that the code compiles.
 
 ## Credits
 
 Originally imported from [this gist](https://gist.github.com/ftk/253347b2c9a53bbd6087f086970106b6)
-by ftk. TLS interception is handled by [third-wheel](https://github.com/campbellC/third-wheel).
+by ftk. TLS interception is handled by [hudsucker](https://github.com/omjadas/hudsucker).

@@ -18,8 +18,10 @@ end
 mp.register_event = function(_, fn) mp.__handler = fn end
 
 mp.command_native = function(t)
-    -- only used for the sleep in the readiness loop
-    os.execute(table.concat(t.args, " "))
+    -- the readiness wait, which runs the proxy binary's --await-file mode
+    local parts = {}
+    for _, a in ipairs(t.args) do parts[#parts + 1] = "'" .. a .. "'" end
+    os.execute(table.concat(parts, " ") .. " >/dev/null 2>&1")
     return {status = 0}
 end
 
