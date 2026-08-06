@@ -3,15 +3,32 @@
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #
-# Override the destination with -ScriptDir.
+# The destination is worked out from where mpv actually keeps its configuration:
+# portable_config beside mpv.exe when that exists, otherwise %APPDATA%\mpv.
+# Override it with -ScriptDir.
 
 [CmdletBinding()]
 param(
-    [string]$ScriptDir = (Join-Path $env:APPDATA 'mpv\scripts\http-ytproxy')
+    [string]$ScriptDir
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location -Path $PSScriptRoot
+
+# A portable mpv reads its configuration from portable_config beside mpv.exe and
+# ignores %APPDATA%\mpv entirely, so installing to the roaming path there puts
+# the script somewhere mpv never looks.
+function Find-MpvScriptDir {
+    $mpv = Get-Command mpv -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($mpv) {
+        $portable = Join-Path (Split-Path $mpv.Source -Parent) 'portable_config'
+        if (Test-Path -LiteralPath $portable -PathType Container) {
+            return (Join-Path $portable 'scripts\http-ytproxy')
+        }
+    }
+    return (Join-Path $env:APPDATA 'mpv\scripts\http-ytproxy')
+}
 
 # Git for Windows ships openssl.exe but leaves usr\bin off PATH, so a machine
 # that plainly has openssl still looks like it does not. Locate it anyway
@@ -44,6 +61,9 @@ function Find-OpenSsl {
     }
     return $null
 }
+
+if (-not $ScriptDir) { $ScriptDir = Find-MpvScriptDir }
+Write-Host "Installing to $ScriptDir"
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'cargo not found. Install Rust from https://rustup.rs and reopen the shell.'
