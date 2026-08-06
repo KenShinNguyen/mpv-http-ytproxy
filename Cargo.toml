@@ -19,3 +19,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dependencies.tokio]
 version = "1"
 features = ["macros", "rt-multi-thread", "net"]
+
+# Standalone package, not a member of anything. Without this, cargo searches
+# parent directories for a workspace root, and an unrelated Cargo.toml sitting
+# in one of them -- a home directory, say -- fails the build with an error that
+# names a file this project has nothing to do with.
+[workspace]
