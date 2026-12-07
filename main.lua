@@ -63,6 +63,19 @@ end
 -- instead of wedging the rest of the session.
 local proxy_port = nil
 local starting = false
+-- Whether the file now playing was routed through the proxy. Set by init(),
+-- cleared on end-file. A proxy that dies while this is set has to be brought
+-- back at once, not on the next file.
+local file_uses_proxy = false
+-- Bumped by every launch, so the exit callback of a proxy that has already
+-- been replaced does not act on its successor's behalf.
+local generation = 0
+-- Times of recent unplanned restarts, for the crash-loop limit below.
+local restarts = {}
+local MAX_RESTARTS, RESTART_WINDOW = 3, 60
+-- Position to resume at when a file is reloaded onto a new port.
+local resume = nil
+local shutting_down = false
 -- Set once a launch fails. Without it every later YouTube file would stall for
 -- the full readiness timeout again, for a proxy that is not going to start.
 local launch_failed = false
@@ -149,8 +162,11 @@ local function file_exists(path)
     return false
 end
 
+local on_proxy_exit
+
 -- Starts the proxy and returns the port it actually bound, or nil on failure.
-local function launch()
+-- port defaults to 0, which lets the OS pick a free one.
+local function launch(port)
     -- Naming the missing file beats letting the subprocess fail silently and
     -- reporting only that no port ever arrived.
     if not file_exists(binary) then
@@ -184,8 +200,9 @@ local function launch()
         "-k", script_dir .. "/key.pem",
         "-r", tostring(opts["chunk-size"]),
         -- Port 0 lets the OS pick a free one, so a second mpv or anything
-        -- already holding a fixed port can no longer collide with us.
-        "-p", "0",
+        -- already holding a fixed port can no longer collide with us. A
+        -- restart asks for the port mpv is already pointed at instead.
+        "-p", tostring(port or 0),
         "--ready-file", ready_file,
         "--log-level", opts["log-level"],
         -- The proxy exits by itself if this mpv dies without cleaning up
@@ -193,19 +210,18 @@ local function launch()
         "--parent-pid", tostring(utils.getpid()),
     }
 
+    generation = generation + 1
+    local gen = generation
     mp.command_native_async({
         name = "subprocess",
         capture_stdout = false,
         playback_only = false,
         args = args,
-    }, function(_success, _result, _err)
+    }, function()
         -- The proxy should outlive every file in the session, so getting here
-        -- means it exited. Next file will start a fresh one.
-        -- Only a proxy that once ran is restarted; one that never came up is
-        -- already marked failed by launch().
-        if proxy_port then
-            proxy_port = nil
-            msg.warn("http-ytproxy exited, will restart on the next file")
+        -- means it exited.
+        if gen == generation then
+            on_proxy_exit()
         end
     end)
 
@@ -222,6 +238,75 @@ local function launch()
     return port
 end
 
+local function proxy_url(port)
+    return "http://127.0.0.1:" .. port
+end
+
+-- Whether another unplanned restart is allowed, recording it if so. A proxy
+-- that keeps dying would otherwise be restarted forever.
+local function may_restart()
+    local now = os.time()
+    local recent = {}
+    for _, t in ipairs(restarts) do
+        if now - t < RESTART_WINDOW then
+            recent[#recent + 1] = t
+        end
+    end
+    restarts = recent
+    if #restarts >= MAX_RESTARTS then
+        return false
+    end
+    restarts[#restarts + 1] = now
+    return true
+end
+
+function on_proxy_exit()
+    local old_port = proxy_port
+    proxy_port = nil
+    -- Never came up (launch() already reported that), or mpv is quitting.
+    if not old_port or shutting_down then
+        return
+    end
+    if not file_uses_proxy then
+        msg.warn("http-ytproxy exited, will restart on the next file")
+        return
+    end
+    if not may_restart() then
+        launch_failed = true
+        msg.error("http-ytproxy keeps exiting; playing without it for the rest of this session")
+        return
+    end
+
+    -- mpv is still pointed at old_port. Bring the proxy back on that same
+    -- port and nothing else has to change: mpv opens every stream with
+    -- reconnect=1 and retries for up to 7s, so ffmpeg picks it up by itself.
+    msg.warn("http-ytproxy exited during playback, restarting it")
+    starting = true
+    proxy_port = launch(old_port)
+    if proxy_port then
+        starting = false
+        msg.info("http-ytproxy is back on port " .. proxy_port)
+        return
+    end
+
+    -- Something else took the port. A new one means reloading the file,
+    -- because mpv reads http-proxy only when it opens a stream. Resume where
+    -- playback was.
+    proxy_port = launch(0)
+    starting = false
+    if not proxy_port then
+        launch_failed = true
+        msg.error("could not restart http-ytproxy; playing without it for the rest of this session")
+        return
+    end
+    resume = {
+        path = mp.get_property("path"),
+        pos = mp.get_property_number("time-pos"),
+    }
+    msg.warn("http-ytproxy restarted on a new port, reloading the file")
+    mp.commandv("playlist-play-index", "current")
+end
+
 local function user_has_proxy()
     -- http-proxy here is the global value: ours is file-local and mpv has
     -- already put the global one back by the time the next file loads.
@@ -235,6 +320,12 @@ local function user_has_proxy()
 end
 
 local function init()
+    file_uses_proxy = false
+    -- Consumed by whichever file loads next, so a stale one never applies to
+    -- a different file.
+    local pending_resume = resume
+    resume = nil
+
     local script_opts = mp.get_property_native("options/script-opts")
     if script_opts and script_opts["http-ytproxy"] == "no" then
         return
@@ -271,13 +362,18 @@ local function init()
     -- File-local: mpv restores the previous values when this file ends, so a
     -- local file, a Twitch stream or anything else played afterwards goes out
     -- directly instead of through the proxy with only its CA trusted.
-    mp.set_property("file-local-options/http-proxy", "http://127.0.0.1:" .. proxy_port)
+    mp.set_property("file-local-options/http-proxy", proxy_url(proxy_port))
     -- Trust the proxy's CA and keep verifying, instead of switching
     -- verification off. Every leaf certificate the proxy mints is signed by
     -- this CA, and while http-proxy is set all traffic goes through the proxy,
     -- so nothing else needs the system trust store.
     mp.set_property("file-local-options/tls-ca-file", script_dir .. "/cert.pem")
     mp.set_property("file-local-options/tls-verify", "yes")
+    file_uses_proxy = true
+
+    if pending_resume and pending_resume.pos and pending_resume.path == mp.get_property("path") then
+        mp.set_property("file-local-options/start", tostring(pending_resume.pos))
+    end
 end
 
 -- A hook, not the start-file event: events reach scripts asynchronously, so
@@ -286,6 +382,12 @@ end
 -- of ytdl_hook (10), so the proxy is up while yt-dlp is still extracting.
 mp.add_hook("on_load", 9, init)
 
+mp.register_event("end-file", function()
+    file_uses_proxy = false
+end)
+
 mp.register_event("shutdown", function()
+    -- mpv stops the proxy on its way out; that exit is not a crash.
+    shutting_down = true
     os.remove(ready_file)
 end)

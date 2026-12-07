@@ -157,8 +157,16 @@ ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
 
 The Lua script launches the proxy with `-p 0` and waits on `--ready-file` before
 pointing mpv at it, so it never collides with a port already in use and never
-sets `http-proxy` to a port that is not listening yet. If the proxy exits, the
-next file starts a fresh one. If it fails to start at all, the script shows the
+sets `http-proxy` to a port that is not listening yet.
+
+If the proxy exits between files, the next YouTube file starts a fresh one. If
+it exits while a file is playing, the script restarts it at once on the same
+port. mpv opens every stream with `reconnect=1` and retries for up to 7
+seconds, so playback carries on from the cache and reconnects by itself. Should
+that port have been taken in the meantime, the proxy comes up on a new one and
+the file is reloaded at the current position, since mpv only reads
+`http-proxy` when it opens a stream. After 3 such restarts within a minute
+the script gives up and plays without the proxy for the rest of the session. If it fails to start at all, the script shows the
 proxy's own reason (a damaged key, say) and plays without it for the rest of
 the session instead of stalling every following file.
 
