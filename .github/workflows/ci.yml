@@ -92,3 +92,32 @@ jobs:
           grep -qi "issuer=.*hostname\.example\.com" out.txt
           grep -q "Verify return code: 0 (ok)" out.txt
           kill -0 $proxy
+
+      # --parent-pid: the proxy must exit on its own once the process it
+      # watches dies, which is what saves a crashed mpv from leaving it behind.
+      - name: Parent watchdog
+        shell: bash
+        run: |
+          set -eux
+          bin=./target/release/http-ytproxy
+          [ -x "$bin" ] || bin="$bin.exe"
+          sleep 300 &
+          parent=$!
+          # Git Bash's $! is an MSYS pid; the proxy needs the Windows one.
+          wpid=$(cat /proc/$parent/winpid 2>/dev/null || echo $parent)
+          rm -f watch.txt
+          "$bin" -c cert.pem -k key.pem -p 0 --ready-file watch.txt \
+            --parent-pid "$wpid" --log-level info &
+          proxy=$!
+          "$bin" --await-file watch.txt --await-timeout 20
+          kill -0 $proxy
+          kill $parent
+          for _ in $(seq 1 20); do
+            kill -0 $proxy 2>/dev/null || break
+            sleep 0.5
+          done
+          if kill -0 $proxy 2>/dev/null; then
+            echo "proxy outlived its parent" >&2
+            exit 1
+          fi
+          [ ! -e watch.txt ]

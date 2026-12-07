@@ -58,7 +58,16 @@ package.loaded["mp.msg"] = {
     error = function(m) errors[#errors + 1] = m end,
     info = function(m) print("   [msg.info] " .. m) end,
 }
-package.loaded["mp.utils"] = {getpid = function() return 4242 end}
+-- The real proxy is launched with --parent-pid, so this has to be a live
+-- process for as long as the tests run: the Lua interpreter itself, the
+-- stand-in for mpv. /proc/self is opened by this process, not a child.
+local self_pid = (function()
+    local f = assert(io.open("/proc/self/stat", "r"))
+    local pid = tonumber(f:read("*l"):match("^(%d+)"))
+    f:close()
+    return pid
+end)()
+package.loaded["mp.utils"] = {getpid = function() return self_pid end}
 package.loaded["mp.options"] = {
     read_options = function(opts, id)
         if not script_opts_native then return end
@@ -125,7 +134,8 @@ check("default chunk size passed", spawned[1] and spawned[1]:find("10485760") ~=
 check("registered as an on_load hook ahead of ytdl_hook", hook and hook.name == "on_load" and hook.priority < 10)
 check("http-proxy is file-local", file_local["http-proxy"] == true)
 check("tls options are file-local", file_local["tls-ca-file"] and file_local["tls-verify"])
-check("ready file is per process", spawned[1] and spawned[1]:find("ready%-port%-4242") ~= nil, spawned[1])
+check("proxy told to watch mpv's pid", spawned[1] and spawned[1]:find("%-%-parent%-pid' '" .. self_pid .. "'") ~= nil, spawned[1])
+check("ready file is per process", spawned[1] and spawned[1]:find("ready%-port%-" .. self_pid) ~= nil, spawned[1])
 
 -- 2. A second YouTube file must reuse the same proxy
 print("\n2. Second file reuses the running proxy")

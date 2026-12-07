@@ -165,6 +165,9 @@ local function launch()
         "-p", "0",
         "--ready-file", ready_file,
         "--log-level", opts["log-level"],
+        -- The proxy exits by itself if this mpv dies without cleaning up
+        -- (crash, kill -9, Task Manager), instead of lingering forever.
+        "--parent-pid", tostring(utils.getpid()),
     }
 
     mp.command_native_async({

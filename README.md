@@ -147,6 +147,7 @@ history scripts such as memo replay.
 | `--ready-file` | — | File to write the bound port into once listening |
 | `--await-file` | — | Block until that file exists, then exit |
 | `--await-timeout` | `5` | Seconds `--await-file` waits |
+| `--parent-pid` | — | Exit, removing the ready file, once this process exits |
 | `--log-level` | `warn` | `error`, `warn`, `info`, `debug` or `trace`; `RUST_LOG` overrides |
 
 `Range` headers that cannot be widened safely are forwarded untouched: suffix
@@ -176,6 +177,8 @@ webpki-roots.
 - `http-proxy` and the TLS settings are file-local: mpv restores them when the
   YouTube file ends, so the next local file or non-YouTube stream goes out
   directly.
+- The script passes mpv's own pid as `--parent-pid`, so if mpv crashes or is
+  killed the proxy notices within a second and exits instead of lingering.
 - Each mpv process uses its own ready file (`.ready-port-<pid>`), so several
   mpv windows opened at once each get their own proxy.
 - thumbfast's helper mpv runs with `--no-config` and fetches thumbnails
