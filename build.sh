@@ -35,19 +35,22 @@ cargo build --release
 rm -f "$(dirname "$scriptdir")/http-ytproxy.lua"
 
 mkdir -p "$scriptdir"
-# plain "cp src... dir": the -t flag is a GNU extension that BSD cp on macOS
-# does not have
-cp target/release/http-ytproxy main.lua "$scriptdir"
+# Copy beside the target and rename over it. Copying straight onto the binary
+# fails with "Text file busy" on Linux while an open mpv is running the proxy,
+# and on macOS rewriting a running binary in place gets it killed. A rename
+# swaps the file without touching the one already running.
+for f in target/release/http-ytproxy main.lua; do
+    name=$(basename "$f")
+    cp "$f" "$scriptdir/.$name.new"
+    mv -f "$scriptdir/.$name.new" "$scriptdir/$name"
+done
 cd "$scriptdir"
 
-# generate private keys for mitm proxy (they don't matter)
-# -nodes leaves the key unencrypted, which rustls requires: it parses the PEM
-# directly and has no passphrase support. Keys from before the rustls switch
-# were passphrase-encrypted and have to be replaced.
+# The CA only ever signs certificates for this machine's own mpv. The proxy
+# generates it itself, so no openssl is needed. Keys from before the rustls
+# switch were passphrase-encrypted, which rustls cannot read, and are replaced.
 if [ ! -f key.pem ] || [ ! -f cert.pem ] || grep -q ENCRYPTED key.pem; then
-    rm -f key.pem cert.pem
-    openssl req -x509 -newkey rsa:4096 -nodes -keyout key.pem -out cert.pem -days 3650 -subj "/C=US/ST=private/L=province/O=city/CN=hostname.example.com"
-    chmod 600 key.pem
+    ./http-ytproxy --generate-ca -c cert.pem -k key.pem
     echo "generated a new CA in $scriptdir"
 else
     echo "kept the existing CA in $scriptdir"

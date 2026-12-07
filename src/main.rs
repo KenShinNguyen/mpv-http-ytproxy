@@ -2,7 +2,10 @@ use argh::FromArgs;
 use hudsucker::{
     certificate_authority::RcgenAuthority,
     hyper::{header::HeaderValue, Request},
-    rcgen::{Issuer, KeyPair},
+    rcgen::{
+        date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    },
     rustls::crypto::aws_lc_rs,
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
@@ -43,6 +46,11 @@ struct StartMitm {
     #[argh(option, default = "5")]
     await_timeout: u64,
 
+    /// write a new CA certificate and private key to -c and -k, replacing any
+    /// that exist, and exit; no openssl needed
+    #[argh(switch)]
+    generate_ca: bool,
+
     /// exit when the process with this pid exits; mpv passes its own pid so a
     /// crashed or killed mpv does not leave the proxy running forever
     #[argh(option)]
@@ -53,8 +61,8 @@ struct StartMitm {
     log_level: String,
 }
 
-/// Widen a byte range so it always reaches `http_chunk_size` bytes past its
-/// start.
+/// Widen a byte range so it always covers `http_chunk_size` bytes from its
+/// start. Range ends are inclusive, so that is `start + chunk - 1`.
 ///
 /// Returns `None` when the header must be forwarded untouched. That covers
 /// suffix ranges (`bytes=-500`), multi-range requests, and anything that is not
@@ -65,8 +73,12 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
     if spec.contains(',') {
         return None;
     }
+    if http_chunk_size == 0 {
+        return None;
+    }
     let start: u64 = spec.split_once('-')?.0.parse().ok()?;
-    let newrange = format!("bytes={}-{}", start, start.saturating_add(http_chunk_size));
+    let end = start.saturating_add(http_chunk_size - 1);
+    let newrange = format!("bytes={}-{}", start, end);
     HeaderValue::from_str(&newrange).ok()
 }
 
@@ -99,9 +111,11 @@ impl HttpHandler for RangeWidener {
 /// Written to a temporary name and renamed, because rename is atomic: a reader
 /// polling for the file either does not see it or sees the whole port, never a
 /// half-written one.
-fn write_ready_file(path: &str, port: u16) -> std::io::Result<()> {
+///
+/// The line is the port on success, or `error: <reason>` when startup failed.
+fn write_ready_file(path: &str, line: &str) -> std::io::Result<()> {
     let tmp = format!("{}.tmp", path);
-    std::fs::write(&tmp, format!("{}\n", port))?;
+    std::fs::write(&tmp, format!("{}\n", line))?;
     std::fs::rename(&tmp, path)
 }
 
@@ -117,6 +131,42 @@ fn await_file(path: &str, timeout_secs: u64) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     false
+}
+
+/// Generate a self-signed CA for the proxy to mint leaf certificates from.
+///
+/// ECDSA P-256, which every TLS stack mpv may be built with (OpenSSL, GnuTLS,
+/// mbedTLS, Schannel) accepts. Valid until 2049 so the dates stay in UTCTime,
+/// which old verifiers handle best.
+fn generate_ca() -> Result<(String, String), hudsucker::rcgen::Error> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "http-ytproxy local CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params.not_before = date_time_ymd(2024, 1, 1);
+    params.not_after = date_time_ymd(2049, 12, 31);
+    let cert = params.self_signed(&key)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Write `contents` to `path`, readable by the owner only on Unix: it is the
+/// CA's private key.
+fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(path)?, contents.as_bytes())
 }
 
 /// Whether the process `pid` still exists.
@@ -187,6 +237,30 @@ fn watch_parent(pid: u32, ready_file: Option<String>) {
     });
 }
 
+/// Load the CA and bind the listening socket: everything that can fail before
+/// the proxy is ready to serve.
+async fn setup(
+    args: &StartMitm,
+) -> Result<(RcgenAuthority, TcpListener), Box<dyn std::error::Error>> {
+    let key_pem = std::fs::read_to_string(&args.key_file)
+        .map_err(|e| format!("cannot read {}: {}", args.key_file, e))?;
+    let cert_pem = std::fs::read_to_string(&args.cert_file)
+        .map_err(|e| format!("cannot read {}: {}", args.cert_file, e))?;
+    let key_pair =
+        KeyPair::from_pem(&key_pem).map_err(|e| format!("bad key {}: {}", args.key_file, e))?;
+    let issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair)
+        .map_err(|e| format!("bad CA certificate {}: {}", args.cert_file, e))?;
+    let ca = RcgenAuthority::new(issuer, 1_000, aws_lc_rs::default_provider());
+
+    // Bind before starting the proxy so the port is already listening by the
+    // time the ready file names it. Port 0 asks the OS for any free port, which
+    // is why the caller learns the real one from that file.
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port)))
+        .await
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {}", args.port, e))?;
+    Ok((ca, listener))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: StartMitm = argh::from_env();
@@ -206,25 +280,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
     }
 
+    if args.generate_ca {
+        let (cert_pem, key_pem) = generate_ca()?;
+        // A key left over from an older pair would not match the new cert.
+        let _ = std::fs::remove_file(&args.key_file);
+        write_private(&args.key_file, &key_pem)?;
+        std::fs::write(&args.cert_file, cert_pem)?;
+        info!(cert = %args.cert_file, key = %args.key_file, "generated a new CA");
+        return Ok(());
+    }
+
     if let Some(pid) = args.parent_pid {
         watch_parent(pid, args.ready_file.clone());
     }
 
-    let key_pem = std::fs::read_to_string(&args.key_file)?;
-    let cert_pem = std::fs::read_to_string(&args.cert_file)?;
-    let key_pair = KeyPair::from_pem(&key_pem)?;
-    let issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair)?;
-    let ca = RcgenAuthority::new(issuer, 1_000, aws_lc_rs::default_provider());
-
-    // Bind before starting the proxy so the port is already listening by the
-    // time the ready file names it. Port 0 asks the OS for any free port, which
-    // is why the caller learns the real one from that file.
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port))).await?;
+    let (ca, listener) = match setup(&args).await {
+        Ok(v) => v,
+        Err(e) => {
+            // Tell whoever waits on the ready file right away, with the reason,
+            // instead of leaving them to time out on a proxy that has quit.
+            if let Some(path) = &args.ready_file {
+                let _ = write_ready_file(path, &format!("error: {}", e));
+            }
+            return Err(e);
+        }
+    };
     let bound = listener.local_addr()?;
     info!(addr = %bound, chunk_size = args.http_chunk_size, "listening");
 
     if let Some(path) = &args.ready_file {
-        if let Err(e) = write_ready_file(path, bound.port()) {
+        if let Err(e) = write_ready_file(path, &bound.port().to_string()) {
             // Not fatal on its own, but whoever launched us is probably waiting
             // on this file and will now time out instead of hanging forever.
             warn!(path, error = %e, "could not write ready file");
@@ -257,12 +342,33 @@ mod tests {
 
     #[test]
     fn widens_a_closed_range_from_its_start() {
-        assert_eq!(widened("bytes=500-1000").as_deref(), Some("bytes=500-1524"));
+        assert_eq!(widened("bytes=500-1000").as_deref(), Some("bytes=500-1523"));
     }
 
     #[test]
     fn widens_an_open_ended_range() {
-        assert_eq!(widened("bytes=0-").as_deref(), Some("bytes=0-1024"));
+        assert_eq!(widened("bytes=0-").as_deref(), Some("bytes=0-1023"));
+    }
+
+    #[test]
+    fn requests_exactly_one_chunk() {
+        let v = widened("bytes=0-").unwrap();
+        let end: u64 = v.rsplit('-').next().unwrap().parse().unwrap();
+        assert_eq!(end + 1, CHUNK);
+    }
+
+    #[test]
+    fn zero_chunk_leaves_ranges_alone() {
+        let value = HeaderValue::from_static("bytes=0-");
+        assert_eq!(widen_range(&value, 0), None);
+    }
+
+    #[test]
+    fn generated_ca_loads_as_an_issuer() {
+        let (cert_pem, key_pem) = generate_ca().unwrap();
+        let key = KeyPair::from_pem(&key_pem).unwrap();
+        Issuer::from_ca_cert_pem(&cert_pem, key).unwrap();
+        assert!(cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
     }
 
     #[test]
