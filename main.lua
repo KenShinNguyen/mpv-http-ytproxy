@@ -1,4 +1,5 @@
 local msg = require 'mp.msg'
+local utils = require 'mp.utils'
 
 -- Configurable with --script-opts=http-ytproxy-chunk-size=33554432 and
 -- --script-opts=http-ytproxy-log-level=debug
@@ -6,6 +7,10 @@ local opts = {
     ["chunk-size"] = 10485760,
     ["log-level"] = "warn",
     ["install-dir"] = "",
+    -- Extra hosts to route through the proxy, comma-separated, e.g. a private
+    -- Invidious or Piped instance: "tube.example.org,piped.example.net".
+    -- A host matches itself and every subdomain of it.
+    ["extra-hosts"] = "",
 }
 require('mp.options').read_options(opts, "http-ytproxy")
 
@@ -31,42 +36,72 @@ if not script_dir or script_dir == "" then
     do return end
 end
 
-local ready_file = script_dir .. "/.ready-port"
+-- One ready file per mpv process. A single shared name let two mpv windows
+-- opened at once delete or read each other's file, so the second window
+-- either timed out or pointed at the first window's proxy.
+local ready_file = script_dir .. "/.ready-port-" .. tostring(utils.getpid())
 
--- YouTube itself plus the front-ends that serve its media. Lua patterns, so
--- dots and dashes are escaped.
-local host_patterns = {
-    "youtube%.com",
-    "youtu%.be",
-    "youtube%-nocookie%.com",
-    "googlevideo%.com",
-    "yewtu%.be",
-    "invidious",
-    "piped%.video",
-    "piped%.kavin%.rocks",
-    "yt%.artemislena%.eu",
+-- YouTube itself plus the front-ends that serve its media. Matched against
+-- the host only, as the host itself or a subdomain of it, so a URL that merely
+-- mentions youtube.com in its query string is not proxied.
+local domains = {
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "googlevideo.com",
+    "yewtu.be",
+    "piped.video",
+    "piped.kavin.rocks",
+    "yt.artemislena.eu",
 }
+for host in opts["extra-hosts"]:gmatch("[^,%s]+") do
+    domains[#domains + 1] = host:lower()
+end
 
 -- Port of the running proxy, or nil when none is running. The subprocess exit
 -- callback clears it, so a proxy that dies gets replaced on the next file
 -- instead of wedging the rest of the session.
 local proxy_port = nil
--- The last http-proxy value we set. Kept separately from proxy_port so that
--- after a crash we can still tell our own leftover setting apart from a proxy
--- the user configured themselves.
-local our_proxy_url = nil
 local starting = false
 
-local function url_is_supported(url)
-    if url:find("^https://") == nil then
-        return false
+local function host_is_supported(host)
+    host = host:lower()
+    -- Invidious instances are too many to list; most carry the name.
+    if host:find("invidious", 1, true) then
+        return true
     end
-    for _, pattern in ipairs(host_patterns) do
-        if url:find(pattern) then
+    for _, domain in ipairs(domains) do
+        if host == domain or host:sub(-(#domain + 1)) == "." .. domain then
             return true
         end
     end
     return false
+end
+
+local function url_is_supported(url)
+    if not url or url == "" then
+        return false
+    end
+    -- ytdl://<video id> and ytdl://ytsearch:... are what memo's history and
+    -- the uosc/console "open" prompts produce; yt-dlp resolves both to
+    -- YouTube. ytdl://https://... wraps an ordinary URL.
+    local rest = url:match("^ytdl://(.*)$")
+    if rest then
+        if rest:match("^[%w_-]+$") or rest:match("^ytsearch%w*:") then
+            return true
+        end
+        url = rest:find("^%a[%w+.-]*://") and rest or ("https://" .. rest)
+    end
+    if url:match("^ytsearch%w*:") then
+        return true
+    end
+    -- Strip any userinfo and port, keep the host.
+    local authority = url:match("^https?://([^/?#]+)")
+    if not authority then
+        return false
+    end
+    local host = authority:gsub("^.*@", ""):gsub(":%d+$", "")
+    return host_is_supported(host)
 end
 
 -- Windows has no sleep command, so the wait is delegated to the proxy binary's
@@ -90,6 +125,8 @@ local function read_ready_port()
     end
     local line = f:read("*l")
     f:close()
+    -- Read once, then gone: the next launch writes a fresh one.
+    os.remove(ready_file)
     if line and line:match("^%d+$") then
         return tonumber(line)
     end
@@ -152,22 +189,35 @@ local function launch()
     return port
 end
 
+local function user_has_proxy()
+    -- http-proxy here is the global value: ours is file-local and mpv has
+    -- already put the global one back by the time the next file loads.
+    local proxy = mp.get_property("http-proxy")
+    if proxy and proxy ~= "" then
+        return true
+    end
+    -- Read as a table so "geo-verification-proxy=" and the like do not count.
+    local raw = mp.get_property_native("ytdl-raw-options")
+    return type(raw) == "table" and raw.proxy ~= nil and raw.proxy ~= ""
+end
+
 local function init()
     local script_opts = mp.get_property_native("options/script-opts")
     if script_opts and script_opts["http-ytproxy"] == "no" then
         return
     end
 
-    local url = mp.get_property("stream-open-filename")
-    if url == nil or not url_is_supported(url) then
+    -- path is what the user opened; stream-open-filename is what mpv will
+    -- actually open, which ytdl_hook rewrites to an edl:// list of
+    -- googlevideo URLs. Checking both makes this independent of whether
+    -- ytdl_hook has run yet.
+    if not (url_is_supported(mp.get_property("path")) or
+            url_is_supported(mp.get_property("stream-open-filename"))) then
         return
     end
 
     -- Leave the user's own proxy configuration alone.
-    local proxy = mp.get_property("http-proxy")
-    local ytdl_raw_options = mp.get_property("ytdl-raw-options")
-    if (proxy and proxy ~= "" and proxy ~= our_proxy_url) or
-       (ytdl_raw_options and ytdl_raw_options:match("proxy=([^ ]+)")) then
+    if user_has_proxy() then
         return
     end
 
@@ -183,14 +233,24 @@ local function init()
         end
     end
 
-    our_proxy_url = "http://127.0.0.1:" .. proxy_port
-    mp.set_property("http-proxy", our_proxy_url)
+    -- File-local: mpv restores the previous values when this file ends, so a
+    -- local file, a Twitch stream or anything else played afterwards goes out
+    -- directly instead of through the proxy with only its CA trusted.
+    mp.set_property("file-local-options/http-proxy", "http://127.0.0.1:" .. proxy_port)
     -- Trust the proxy's CA and keep verifying, instead of switching
-    -- verification off for the whole session. Every leaf certificate the proxy
-    -- mints is signed by this CA, and while http-proxy is set all traffic goes
-    -- through the proxy, so nothing else needs the system trust store.
-    mp.set_property("tls-ca-file", script_dir .. "/cert.pem")
-    mp.set_property("tls-verify", "yes")
+    -- verification off. Every leaf certificate the proxy mints is signed by
+    -- this CA, and while http-proxy is set all traffic goes through the proxy,
+    -- so nothing else needs the system trust store.
+    mp.set_property("file-local-options/tls-ca-file", script_dir .. "/cert.pem")
+    mp.set_property("file-local-options/tls-verify", "yes")
 end
 
-mp.register_event("start-file", init)
+-- A hook, not the start-file event: events reach scripts asynchronously, so
+-- with start-file mpv could already be opening the stream before http-proxy
+-- was set. on_load blocks loading until it returns. Priority 9 runs it ahead
+-- of ytdl_hook (10), so the proxy is up while yt-dlp is still extracting.
+mp.add_hook("on_load", 9, init)
+
+mp.register_event("shutdown", function()
+    os.remove(ready_file)
+end)

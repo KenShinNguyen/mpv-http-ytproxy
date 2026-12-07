@@ -16,9 +16,11 @@ toolchain is enough to build it on Linux, macOS and Windows alike.
 
 ## How it works
 
-- `main.lua` runs on mpv's `start-file` event. If the URL looks like YouTube or
-  one of the front-ends that serve its media, it launches `http-ytproxy` once
-  per mpv session, points `http-proxy` at it, and trusts the proxy's CA.
+- `main.lua` runs as an `on_load` hook, ahead of mpv's `ytdl_hook`, so nothing
+  is opened before the proxy is in place. If the URL looks like YouTube or one
+  of the front-ends that serve its media, it launches `http-ytproxy` once per
+  mpv session and, for that file only, points `http-proxy` at it and trusts
+  the proxy's CA.
 - `http-ytproxy` (`src/main.rs`) terminates TLS with a locally generated CA,
   rewrites `bytes=<start>-<end>` into `bytes=<start>-<start+chunk>`, and
   forwards the request upstream.
@@ -119,13 +121,20 @@ either through mpv's `http-proxy` or through a `proxy=` entry in
 | `http-ytproxy-chunk-size=<bytes>` | `10485760` | Range chunk size |
 | `http-ytproxy-log-level=<level>` | `warn` | Proxy log level |
 | `http-ytproxy-install-dir=<path>` | — | Where the binary and CA live, if not beside `main.lua` |
+| `http-ytproxy-extra-hosts=<a,b>` | — | More hosts to proxy, e.g. your own Invidious/Piped instance; subdomains included |
 
 ```sh
 mpv --script-opts=http-ytproxy-chunk-size=33554432 https://youtu.be/...
 ```
 
+Options can also live in `script-opts/http-ytproxy.conf`, one `key=value` per
+line without the `http-ytproxy-` prefix.
+
 The script recognises `youtube.com`, `youtu.be`, `youtube-nocookie.com`,
-`googlevideo.com`, and the Invidious/Piped front-ends.
+`googlevideo.com`, and the Invidious/Piped front-ends, matched on the host (a
+URL that only mentions `youtube.com` in its query string is left alone). It
+also handles `ytdl://<video id>`, `ytdl://<url>` and `ytsearch:` — the forms
+history scripts such as memo replay.
 
 ## Proxy options
 
@@ -164,8 +173,14 @@ webpki-roots.
 
 ## Caveats
 
-- `http-proxy` and the TLS settings stay set for the rest of the mpv session
-  once a supported URL has been played.
+- `http-proxy` and the TLS settings are file-local: mpv restores them when the
+  YouTube file ends, so the next local file or non-YouTube stream goes out
+  directly.
+- Each mpv process uses its own ready file (`.ready-port-<pid>`), so several
+  mpv windows opened at once each get their own proxy.
+- thumbfast's helper mpv runs with `--no-config` and fetches thumbnails
+  directly, not through the proxy. That is fine: it reads a few KiB per seek,
+  and widening those reads to 10 MiB would only slow thumbnails down.
 - The proxy listens on loopback only.
 
 ## Development
