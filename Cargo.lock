@@ -626,9 +626,11 @@ version = "0.1.0"
 dependencies = [
  "argh",
  "hudsucker",
+ "libc",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

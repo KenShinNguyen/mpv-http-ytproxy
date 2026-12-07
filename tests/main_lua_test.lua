@@ -3,6 +3,9 @@
 local INSTALL = os.getenv("INSTALL_DIR")
 
 local props = {}
+-- Names set through file-local-options/, which mpv resets when the file ends.
+local file_local = {}
+local hook = nil
 local script_opts_native = nil
 local exit_callbacks = {}
 local spawned = {}
@@ -13,12 +16,23 @@ local errors = {}
 local mp = {}
 mp.get_script_directory = function() return script_directory end
 mp.get_property = function(name) return props[name] end
-mp.set_property = function(name, value) props[name] = tostring(value) end
+mp.set_property = function(name, value)
+    local bare = name:match("^file%-local%-options/(.+)$")
+    if bare then
+        file_local[bare] = true
+        name = bare
+    end
+    props[name] = tostring(value)
+end
 mp.get_property_native = function(name)
     if name == "options/script-opts" then return script_opts_native end
-    return nil
+    return props[name]
 end
-mp.register_event = function(_, fn) mp.__handler = fn end
+mp.register_event = function() end
+mp.add_hook = function(name, priority, fn)
+    hook = {name = name, priority = priority}
+    mp.__handler = fn
+end
 
 mp.command_native = function(t)
     -- the readiness wait, which runs the proxy binary's --await-file mode
@@ -44,6 +58,16 @@ package.loaded["mp.msg"] = {
     error = function(m) errors[#errors + 1] = m end,
     info = function(m) print("   [msg.info] " .. m) end,
 }
+-- The real proxy is launched with --parent-pid, so this has to be a live
+-- process for as long as the tests run: the Lua interpreter itself, the
+-- stand-in for mpv. /proc/self is opened by this process, not a child.
+local self_pid = (function()
+    local f = assert(io.open("/proc/self/stat", "r"))
+    local pid = tonumber(f:read("*l"):match("^(%d+)"))
+    f:close()
+    return pid
+end)()
+package.loaded["mp.utils"] = {getpid = function() return self_pid end}
 package.loaded["mp.options"] = {
     read_options = function(opts, id)
         if not script_opts_native then return end
@@ -76,6 +100,7 @@ end
 
 local function load_script()
     props = {}
+    file_local = {}
     exit_callbacks = {}
     spawned = {}
     errors = {}
@@ -84,8 +109,14 @@ local function load_script()
     dofile(INSTALL .. "/main.lua")
 end
 
-local function fire(url)
-    props["stream-open-filename"] = url
+local function fire(url, stream)
+    -- mpv puts file-local options back when the previous file ends.
+    for name in pairs(file_local) do
+        props[name] = nil
+    end
+    file_local = {}
+    props["path"] = url
+    props["stream-open-filename"] = stream or url
     mp.__handler()
 end
 
@@ -100,6 +131,11 @@ check("tls-ca-file points at cert.pem", props["tls-ca-file"] == INSTALL .. "/cer
 check("tls-verify is yes, not no", props["tls-verify"] == "yes", tostring(props["tls-verify"]))
 check("proxy launched with -p 0", spawned[1] and spawned[1]:find("%-p' '0'") ~= nil, spawned[1])
 check("default chunk size passed", spawned[1] and spawned[1]:find("10485760") ~= nil)
+check("registered as an on_load hook ahead of ytdl_hook", hook and hook.name == "on_load" and hook.priority < 10)
+check("http-proxy is file-local", file_local["http-proxy"] == true)
+check("tls options are file-local", file_local["tls-ca-file"] and file_local["tls-verify"])
+check("proxy told to watch mpv's pid", spawned[1] and spawned[1]:find("%-%-parent%-pid' '" .. self_pid .. "'") ~= nil, spawned[1])
+check("ready file is per process", spawned[1] and spawned[1]:find("ready%-port%-" .. self_pid) ~= nil, spawned[1])
 
 -- 2. A second YouTube file must reuse the same proxy
 print("\n2. Second file reuses the running proxy")
@@ -170,6 +206,59 @@ check("a new proxy was spawned", #spawned == spawned_before + 1, "spawned=" .. #
 local second_port = (props["http-proxy"] or ""):match("(%d+)$")
 check("http-proxy repointed to the new port", second_port ~= nil and second_port ~= first_port,
       tostring(first_port) .. " -> " .. tostring(second_port))
+
+-- 8b. Next non-YouTube file after a YouTube one goes out directly
+print("\n8b. Proxy does not leak into the next, non-YouTube file")
+fire("https://example.com/video.mp4")
+check("http-proxy reset after the YouTube file", props["http-proxy"] == nil, tostring(props["http-proxy"]))
+check("tls-ca-file reset too", props["tls-ca-file"] == nil, tostring(props["tls-ca-file"]))
+
+-- 8c. ytdl:// forms used by memo and the open prompts
+print("\n8c. ytdl:// and ytsearch URLs")
+for _, url in ipairs({
+    "ytdl://dQw4w9WgXcQ",
+    "ytdl://ytsearch:lofi",
+    "ytdl://https://www.youtube.com/watch?v=x",
+    "ytdl://youtu.be/x",
+    "ytsearch5:lofi",
+}) do
+    fire(url)
+    check(url, props["http-proxy"] ~= nil)
+end
+for _, url in ipairs({
+    "ytdl://https://vimeo.com/123",
+    "https://example.com/?ref=youtube.com",
+    "https://notyoutube.com/watch?v=x",
+    "/home/user/video.mkv",
+}) do
+    fire(url)
+    check("not proxied: " .. url, props["http-proxy"] == nil, tostring(props["http-proxy"]))
+end
+
+-- 8d. Already resolved by ytdl_hook: path is the page, stream is edl://
+print("\n8d. Works whether or not ytdl_hook already ran")
+fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/x")
+check("proxied", props["http-proxy"] ~= nil)
+
+-- 8e. ytdl-raw-options proxy, and lookalike keys that are not one
+print("\n8e. ytdl-raw-options proxy detection")
+props["ytdl-raw-options"] = {proxy = "socks5://127.0.0.1:1080"}
+fire("https://youtu.be/x")
+check("raw proxy respected", props["http-proxy"] == nil, tostring(props["http-proxy"]))
+props["ytdl-raw-options"] = {["geo-verification-proxy"] = "http://x:1", ["cookies-from-browser"] = "firefox"}
+fire("https://youtu.be/x")
+check("geo-verification-proxy is not a proxy", props["http-proxy"] ~= nil)
+props["ytdl-raw-options"] = nil
+
+-- 8f. extra-hosts
+print("\n8f. extra-hosts option")
+script_opts_native = {["http-ytproxy-extra-hosts"] = "tube.example.org, piped.example.net"}
+load_script()
+fire("https://tube.example.org/watch?v=x")
+check("extra host proxied", props["http-proxy"] ~= nil)
+fire("https://cdn.piped.example.net/videoplayback?x")
+check("subdomain of extra host proxied", props["http-proxy"] ~= nil)
+script_opts_native = nil
 
 -- 9. Installed as a single .lua file instead of a script directory
 print("\n9. Single-file install fails loudly, not with a traceback")

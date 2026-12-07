@@ -43,6 +43,11 @@ struct StartMitm {
     #[argh(option, default = "5")]
     await_timeout: u64,
 
+    /// exit when the process with this pid exits; mpv passes its own pid so a
+    /// crashed or killed mpv does not leave the proxy running forever
+    #[argh(option)]
+    parent_pid: Option<u32>,
+
     /// log level: error, warn, info, debug or trace. RUST_LOG overrides it.
     #[argh(option, default = "\"warn\".to_string()")]
     log_level: String,
@@ -114,6 +119,74 @@ fn await_file(path: &str, timeout_secs: u64) -> bool {
     false
 }
 
+/// Whether the process `pid` still exists.
+///
+/// Signal 0 delivers nothing and only checks the pid. EPERM means it exists but
+/// belongs to someone else, which still counts as alive.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: kill with signal 0 has no side effects.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Block until the process `pid` exits.
+///
+/// Polls once a second. mpv cleans the proxy up itself on a normal quit, so this
+/// only matters after a crash or a kill, where a second's delay is irrelevant.
+#[cfg(unix)]
+fn wait_for_exit(pid: u32) {
+    while process_alive(pid) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Block until the process `pid` exits.
+///
+/// Waits on a process handle rather than polling the pid: the handle pins that
+/// exact process, so a later process that reuses the pid cannot keep us alive.
+#[cfg(windows)]
+fn wait_for_exit(pid: u32) {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: plain Win32 calls; the handle is only used here and is released
+    // when the process exits.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            if GetLastError() == ERROR_INVALID_PARAMETER {
+                // No such process: the parent is already gone.
+                return;
+            }
+            warn!(pid, "cannot watch the parent process; it will not stop us");
+            loop {
+                std::thread::park();
+            }
+        }
+        WaitForSingleObject(handle, INFINITE);
+    }
+}
+
+/// Exit once `pid` exits, removing the ready file on the way out so a crashed
+/// mpv leaves nothing behind in its script directory.
+fn watch_parent(pid: u32, ready_file: Option<String>) {
+    std::thread::spawn(move || {
+        wait_for_exit(pid);
+        info!(pid, "parent exited, shutting down");
+        if let Some(path) = ready_file {
+            let _ = std::fs::remove_file(path);
+        }
+        std::process::exit(0);
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: StartMitm = argh::from_env();
@@ -131,6 +204,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Err(format!("{} did not appear within {}s", path, args.await_timeout).into())
         };
+    }
+
+    if let Some(pid) = args.parent_pid {
+        watch_parent(pid, args.ready_file.clone());
     }
 
     let key_pem = std::fs::read_to_string(&args.key_file)?;
@@ -217,6 +294,33 @@ mod tests {
         assert_eq!(widened("bytes=abc-def"), None);
         assert_eq!(widened("bytes=0"), None);
         assert_eq!(widened("bytes="), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_process_is_alive() {
+        assert!(process_alive(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaped_child_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
+    }
+
+    #[test]
+    fn wait_for_exit_returns_once_the_process_is_gone() {
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        // Would hang forever if a dead parent were mistaken for a live one.
+        wait_for_exit(pid);
     }
 
     #[test]
