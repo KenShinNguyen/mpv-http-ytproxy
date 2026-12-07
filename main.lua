@@ -63,6 +63,9 @@ end
 -- instead of wedging the rest of the session.
 local proxy_port = nil
 local starting = false
+-- Set once a launch fails. Without it every later YouTube file would stall for
+-- the full readiness timeout again, for a proxy that is not going to start.
+local launch_failed = false
 
 local function host_is_supported(host)
     host = host:lower()
@@ -130,6 +133,10 @@ local function read_ready_port()
     if line and line:match("^%d+$") then
         return tonumber(line)
     end
+    -- The proxy reports its own startup failure here, e.g. a damaged key.
+    if line and line:match("^error: ") then
+        return nil, line:sub(8)
+    end
     return nil
 end
 
@@ -146,9 +153,25 @@ end
 local function launch()
     -- Naming the missing file beats letting the subprocess fail silently and
     -- reporting only that no port ever arrived.
-    for _, path in ipairs({binary, script_dir .. "/cert.pem", script_dir .. "/key.pem"}) do
-        if not file_exists(path) then
-            msg.error("missing " .. path .. " -- rerun the installer")
+    if not file_exists(binary) then
+        msg.error("missing " .. binary .. " -- rerun the installer")
+        return nil
+    end
+
+    -- The CA is only ever trusted by this mpv, so a missing or half-deleted
+    -- pair is simply regenerated rather than sending the user back to the
+    -- installer.
+    local cert, key = script_dir .. "/cert.pem", script_dir .. "/key.pem"
+    if not (file_exists(cert) and file_exists(key)) then
+        msg.info("no CA in " .. script_dir .. ", generating one")
+        mp.command_native({
+            name = "subprocess",
+            playback_only = false,
+            args = {binary, "--generate-ca", "-c", cert, "-k", key},
+        })
+        if not (file_exists(cert) and file_exists(key)) then
+            msg.error("could not generate the CA in " .. script_dir ..
+                      " -- is the directory writable?")
             return nil
         end
     end
@@ -178,15 +201,22 @@ local function launch()
     }, function(_success, _result, _err)
         -- The proxy should outlive every file in the session, so getting here
         -- means it exited. Next file will start a fresh one.
-        proxy_port = nil
-        msg.warn("http-ytproxy exited, will restart on the next file")
+        -- Only a proxy that once ran is restarted; one that never came up is
+        -- already marked failed by launch().
+        if proxy_port then
+            proxy_port = nil
+            msg.warn("http-ytproxy exited, will restart on the next file")
+        end
     end)
 
     -- Pointing mpv at the port before it is listening is what produced
     -- sporadic "Connection refused" on the first file.
     await_ready_file(5)
-    local port = read_ready_port()
-    if not port then
+    local port, err = read_ready_port()
+    if err then
+        msg.error("http-ytproxy failed to start: " .. err)
+        msg.error("delete cert.pem and key.pem in " .. script_dir .. " to regenerate them")
+    elseif not port then
         msg.error("http-ytproxy did not report a port within 5s")
     end
     return port
@@ -225,13 +255,15 @@ local function init()
     end
 
     if not proxy_port then
-        if starting then
+        if starting or launch_failed then
             return
         end
         starting = true
         proxy_port = launch()
         starting = false
         if not proxy_port then
+            launch_failed = true
+            msg.warn("playing without http-ytproxy for the rest of this session")
             return
         end
     end

@@ -38,6 +38,10 @@ copies it together with `main.lua` into `~/.config/mpv/scripts/http-ytproxy`,
 and generates the CA keypair the proxy signs with. Set `MPV_SCRIPT_DIR` to
 install somewhere else.
 
+Re-running it updates an existing install, even with mpv open: files are
+swapped in by rename, so the proxy an open mpv is running keeps going and the
+next mpv picks up the new one.
+
 ### Windows
 
 ```powershell
@@ -45,9 +49,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 Installs into `%APPDATA%\mpv\scripts\http-ytproxy`; override with `-ScriptDir`.
-Needs a Rust toolchain from [rustup](https://rustup.rs) and an `openssl` binary
-on `PATH` for the one-off keypair — Git for Windows ships one at
-`C:\Program Files\Git\usr\bin\openssl.exe`.
+Installs into `portable_config\scripts\http-ytproxy` instead when mpv is a
+portable install. Needs only a Rust toolchain from [rustup](https://rustup.rs).
+Close every mpv window first: Windows will not replace a running
+`http-ytproxy.exe`, and the installer says so if one is.
 
 ### Layout
 
@@ -83,23 +88,16 @@ scriptdir=~/.config/mpv/scripts/http-ytproxy
 mkdir -p "$scriptdir"
 cp target/release/http-ytproxy main.lua "$scriptdir"
 cd "$scriptdir"
-openssl req -x509 -newkey rsa:4096 -nodes -keyout key.pem -out cert.pem \
-  -days 3650 -subj "/C=US/ST=private/L=province/O=city/CN=hostname.example.com"
+./http-ytproxy --generate-ca -c cert.pem -k key.pem
 ```
 
-The key must be **unencrypted** (`-nodes`): rustls parses the PEM directly and
-has no passphrase support. The CA only ever signs certificates for this
-machine's own mpv, so it carries no trust beyond this install.
+The CA only ever signs certificates for this machine's own mpv, so it carries
+no trust beyond this install. You can skip that last step: `main.lua` generates
+the pair itself on first use if either file is missing, so deleting both is
+also how to replace a damaged CA.
 
-Running that `openssl` line from Git Bash on Windows needs one extra step —
-Git Bash rewrites `/CN=...` into a Windows path and openssl then rejects it:
-
-```sh
-MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:4096 -nodes \
-  -keyout key.pem -out cert.pem -days 3650 -subj "/CN=hostname.example.com"
-```
-
-`install.ps1` is unaffected, since PowerShell does no such rewriting.
+A CA you made with `openssl req -x509 -nodes ...` keeps working; the key just
+has to be unencrypted, because rustls has no passphrase support.
 
 ## Usage
 
@@ -144,11 +142,15 @@ history scripts such as memo replay.
 | `-c` | `cert.pem` | CA certificate |
 | `-k` | `key.pem` | CA private key, unencrypted |
 | `-r` | `10485760` | Chunk size in bytes |
-| `--ready-file` | — | File to write the bound port into once listening |
+| `--ready-file` | — | File to write the bound port into once listening, or `error: <reason>` if startup fails |
+| `--generate-ca` | — | Write a new CA to `-c`/`-k` and exit |
 | `--await-file` | — | Block until that file exists, then exit |
 | `--await-timeout` | `5` | Seconds `--await-file` waits |
 | `--parent-pid` | — | Exit, removing the ready file, once this process exits |
 | `--log-level` | `warn` | `error`, `warn`, `info`, `debug` or `trace`; `RUST_LOG` overrides |
+
+A widened range asks for exactly one chunk: `bytes=N-` becomes
+`bytes=N-(N+chunk-1)`, range ends being inclusive.
 
 `Range` headers that cannot be widened safely are forwarded untouched: suffix
 ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
@@ -156,7 +158,9 @@ ranges (`bytes=-500`), multi-range requests, and non-`bytes` units.
 The Lua script launches the proxy with `-p 0` and waits on `--ready-file` before
 pointing mpv at it, so it never collides with a port already in use and never
 sets `http-proxy` to a port that is not listening yet. If the proxy exits, the
-next file starts a fresh one.
+next file starts a fresh one. If it fails to start at all, the script shows the
+proxy's own reason (a damaged key, say) and plays without it for the rest of
+the session instead of stalling every following file.
 
 `--await-file` exists so the script can block without a `sleep` command, which
 Windows does not have.

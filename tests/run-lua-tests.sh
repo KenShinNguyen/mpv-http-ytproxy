@@ -17,9 +17,7 @@ install_dir=$(mktemp -d)
 trap 'pkill -f "http-ytproxy.*$install_dir" >/dev/null 2>&1 || true; rm -rf "$install_dir"' EXIT
 
 cp "$binary" "$repo/main.lua" "$install_dir"
-openssl req -x509 -newkey rsa:2048 -nodes -keyout "$install_dir/key.pem" \
-    -out "$install_dir/cert.pem" -days 1 \
-    -subj "/CN=hostname.example.com" 2>/dev/null
+"$binary" --generate-ca -c "$install_dir/cert.pem" -k "$install_dir/key.pem"
 
 cd "$install_dir"
 INSTALL_DIR="$install_dir" "$lua" "$repo/tests/main_lua_test.lua"

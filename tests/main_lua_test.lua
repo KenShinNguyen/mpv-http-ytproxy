@@ -298,6 +298,39 @@ if mp.__handler then
     check("http-proxy left unset", props["http-proxy"] == nil, tostring(props["http-proxy"]))
 end
 
+-- 12. Missing CA is generated rather than reported
+print("\n12. Missing CA is generated on first use")
+local fresh = INSTALL .. "/fresh"
+os.execute("rm -rf '" .. fresh .. "' && mkdir -p '" .. fresh .. "' && cp '" .. INSTALL ..
+           "/http-ytproxy' '" .. fresh .. "/'")
+script_opts_native = {["http-ytproxy-install-dir"] = fresh}
+load_script()
+fire("https://youtu.be/x")
+local f = io.open(fresh .. "/cert.pem", "r")
+check("cert.pem generated", f ~= nil)
+if f then f:close() end
+check("proxy started with the generated CA", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
+      tostring(props["http-proxy"]) .. " " .. table.concat(errors, "; "))
+
+-- 13. A proxy that cannot start is tried once per session, not once per file
+print("\n13. Failed launch is not retried on every file")
+local broken = INSTALL .. "/broken"
+os.execute("rm -rf '" .. broken .. "' && mkdir -p '" .. broken .. "' && cp '" .. INSTALL ..
+           "/http-ytproxy' '" .. INSTALL .. "/cert.pem' '" .. broken .. "/' && echo garbage > '" ..
+           broken .. "/key.pem'")
+script_opts_native = {["http-ytproxy-install-dir"] = broken}
+load_script()
+fire("https://youtu.be/x")
+check("first file tried to launch", #spawned == 1, "spawned=" .. #spawned)
+check("http-proxy left unset", props["http-proxy"] == nil, tostring(props["http-proxy"]))
+local why = table.concat(errors, "\n")
+check("the proxy's own reason is shown", why:find("bad key") ~= nil, why)
+local t0 = os.time()
+fire("https://youtu.be/y")
+check("second file did not launch again", #spawned == 1, "spawned=" .. #spawned)
+check("second file did not wait", os.time() - t0 <= 1)
+script_opts_native = nil
+
 print("")
 if failures == 0 then
     print("ALL LUA TESTS PASSED")
