@@ -48,11 +48,24 @@ next mpv picks up the new one.
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Installs into `%APPDATA%\mpv\scripts\http-ytproxy`; override with `-ScriptDir`.
-Installs into `portable_config\scripts\http-ytproxy` instead when mpv is a
-portable install. Needs only a Rust toolchain from [rustup](https://rustup.rs).
-Close every mpv window first: Windows will not replace a running
-`http-ytproxy.exe`, and the installer says so if one is.
+Installs into `%APPDATA%\mpv\scripts\http-ytproxy`, or into
+`portable_config\scripts\http-ytproxy` when mpv is a portable install; override
+with `-ScriptDir`. Close every mpv window first: Windows will not replace a
+running `http-ytproxy.exe`, and the installer says so if one is.
+
+No Rust needed. With a working Rust toolchain the installer builds the proxy;
+without one, or if the build fails, it downloads the binary CI built from the
+latest `main` (the [`latest` release](../../releases/tag/latest)) and checks its
+SHA-256. Building on Windows needs the Visual Studio C++ Build Tools for
+`link.exe` as well as Rust, several GB for one small exe, so `-Prebuilt` goes
+straight to the download:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Prebuilt
+```
+
+`main.lua` comes from your checkout and the binary from the latest `main`, so
+keep the checkout on `main` and pulled; the installer warns when they differ.
 
 ### Layout
 
