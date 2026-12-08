@@ -1,0 +1,73 @@
+# Publishes the Windows proxy binary on every push to main, so install.ps1 can
+# install without Rust and the Visual Studio C++ Build Tools (several GB just
+# for link.exe). The release is a rolling one: tag "latest", whose assets are
+# replaced each time.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eux
+          mkdir dist
+          cp target/release/http-ytproxy.exe dist/http-ytproxy-windows-x86_64.exe
+          cd dist
+          sha256sum http-ytproxy-windows-x86_64.exe > http-ytproxy-windows-x86_64.exe.sha256
+          echo "$GITHUB_SHA" > commit.txt
+          cat http-ytproxy-windows-x86_64.exe.sha256 commit.txt
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          notes="Built by CI from $GITHUB_SHA. install.ps1 downloads this when Rust or the Build Tools are missing, or with -Prebuilt."
+          if gh release view latest >/dev/null 2>&1; then
+            # Move the tag to this commit so the release says what it contains.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
+              -f sha="$GITHUB_SHA" -F force=true
+            gh release edit latest --notes "$notes"
+          else
+            gh release create latest --target "$GITHUB_SHA" \
+              --title "Latest build from main" --notes "$notes" --prerelease
+          fi
+          gh release upload latest dist/* --clobber
+
+      # Installs from the release just published, the way a user without Rust
+      # would, and checks the proxy runs. Catches a broken download path or
+      # checksum before anyone else does.
+      - name: Install from the release
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'mpv\scripts\http-ytproxy'
+          powershell -ExecutionPolicy Bypass -File install.ps1 -Prebuilt -ScriptDir $dir
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
+          & (Join-Path $dir 'http-ytproxy.exe') --help
+          if (-not (Test-Path (Join-Path $dir 'cert.pem'))) { throw 'no CA generated' }

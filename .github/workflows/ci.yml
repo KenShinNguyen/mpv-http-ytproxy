@@ -133,3 +133,17 @@ jobs:
             exit 1
           fi
           [ ! -e watch.txt ]
+
+      # install.ps1 end to end, building path: cargo is on the runner, so this
+      # builds, installs into a throwaway directory and generates the CA. The
+      # download path is checked by the release workflow, after publishing.
+      - name: install.ps1
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'mpv\scripts\http-ytproxy'
+          powershell -ExecutionPolicy Bypass -File install.ps1 -ScriptDir $dir
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
+          foreach ($f in 'http-ytproxy.exe', 'main.lua', 'cert.pem', 'key.pem') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "missing $f" }
+          }
