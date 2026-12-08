@@ -28,7 +28,11 @@ mp.get_property_native = function(name)
     if name == "options/script-opts" then return script_opts_native end
     return props[name]
 end
-mp.register_event = function() end
+local events = {}
+local commands = {}
+mp.register_event = function(name, fn) events[name] = fn end
+mp.get_property_number = function(name) return tonumber(props[name]) end
+mp.commandv = function(...) commands[#commands + 1] = table.concat({...}, " ") end
 mp.add_hook = function(name, priority, fn)
     hook = {name = name, priority = priority}
     mp.__handler = fn
@@ -101,6 +105,8 @@ end
 local function load_script()
     props = {}
     file_local = {}
+    events = {}
+    commands = {}
     exit_callbacks = {}
     spawned = {}
     errors = {}
@@ -110,6 +116,7 @@ local function load_script()
 end
 
 local function fire(url, stream)
+    if events["end-file"] then events["end-file"]() end
     -- mpv puts file-local options back when the previous file ends.
     for name in pairs(file_local) do
         props[name] = nil
@@ -192,13 +199,14 @@ fire("https://youtu.be/x")
 check("custom chunk size passed to binary", spawned[1] and spawned[1]:find("33554432") ~= nil, spawned[1])
 
 -- 8. Restart after the proxy dies
-print("\n8. Proxy crash -> relaunch on next file (item 4)")
+print("\n8. Proxy exits between files -> relaunch on next file")
 script_opts_native = nil
 load_script()
 fire("https://youtu.be/x")
 local first_port = (props["http-proxy"] or ""):match("(%d+)$")
 os.execute("pkill -f 'http-ytproxy.*ready-port' >/dev/null 2>&1")
 os.execute("sleep 0.3")
+events["end-file"]() -- stopped playing first, so the restart can wait
 exit_callbacks[1](false, {status = 1}, nil) -- mpv delivers the exit callback
 local spawned_before = #spawned
 fire("https://youtu.be/x")
@@ -331,6 +339,93 @@ check("second file did not launch again", #spawned == 1, "spawned=" .. #spawned)
 check("second file did not wait", os.time() - t0 <= 1)
 script_opts_native = nil
 
+local function last_exit(...)
+    return exit_callbacks[#exit_callbacks](...)
+end
+local function kill_proxies()
+    os.execute("pkill -f 'http-ytproxy -c' >/dev/null 2>&1")
+    os.execute("sleep 0.3")
+end
+local function port_of(url) return (url or ""):match("127%.0%.0%.1:(%d+)") end
+
+-- 14. Proxy dies mid-playback: back on the same port, nothing reloaded
+print("\n14. Crash during playback -> restarted on the same port")
+script_opts_native = nil
+load_script()
+fire("https://youtu.be/x")
+local playing_port = port_of(props["http-proxy"])
+kill_proxies()
+local before14 = #spawned
+last_exit(false, {status = 1}, nil)
+check("restarted immediately", #spawned == before14 + 1, "spawned=" .. #spawned)
+check("asked for the same port", spawned[#spawned]:find("%-p' '" .. tostring(playing_port) .. "'") ~= nil,
+      spawned[#spawned])
+check("mpv still points at that port", port_of(props["http-proxy"]) == playing_port)
+check("file not reloaded", #commands == 0, table.concat(commands, "; "))
+-- os.execute returns true (5.2+) or 0 (5.1/LuaJIT) on success.
+local ok14 = os.execute("bash -c 'exec 3<>/dev/tcp/127.0.0.1/" .. playing_port .. "' 2>/dev/null")
+check("proxy listening again on that port", ok14 == true or ok14 == 0)
+
+-- 15. Port taken by then: new port, reload at the same position
+print("\n15. Crash with the port taken -> new port, file reloaded in place")
+load_script()
+fire("https://youtu.be/x")
+local taken = port_of(props["http-proxy"])
+props["time-pos"] = 754.5
+-- The old proxy is left running, so it still holds the port.
+local before15 = #spawned
+last_exit(false, {status = 1}, nil)
+check("tried the old port, then a new one", #spawned == before15 + 2, "spawned=" .. #spawned)
+check("reload requested", commands[1] == "playlist-play-index current", tostring(commands[1]))
+fire("https://youtu.be/x")
+local new_port = port_of(props["http-proxy"])
+check("reloaded file uses the new port", new_port ~= nil and new_port ~= taken,
+      tostring(taken) .. " -> " .. tostring(new_port))
+check("resumes where it was", props["start"] == "754.5", tostring(props["start"]))
+check("resume position is file-local", file_local["start"] == true)
+fire("https://youtu.be/other")
+check("resume not applied to the next file", props["start"] == nil, tostring(props["start"]))
+props["time-pos"] = nil
+
+-- 16. A proxy that keeps dying is given up on
+print("\n16. Crash loop -> give up after 3 restarts")
+load_script()
+fire("https://youtu.be/x")
+for _ = 1, 3 do
+    kill_proxies()
+    last_exit(false, {status = 1}, nil)
+end
+local before16 = #spawned
+kill_proxies()
+errors = {}
+last_exit(false, {status = 1}, nil)
+check("fourth crash not restarted", #spawned == before16, "spawned=" .. #spawned)
+check("says why", table.concat(errors, "\n"):find("keeps exiting") ~= nil, table.concat(errors, "\n"))
+fire("https://youtu.be/y")
+check("rest of session plays without it", #spawned == before16 and props["http-proxy"] == nil)
+
+-- 17. Quitting mpv is not a crash
+print("\n17. Exit during shutdown is not restarted")
+load_script()
+fire("https://youtu.be/x")
+events["shutdown"]()
+kill_proxies()
+local before17 = #spawned
+last_exit(false, {status = 1}, nil)
+check("nothing restarted on quit", #spawned == before17, "spawned=" .. #spawned)
+
+-- 18. A replaced proxy's late exit callback is ignored
+print("\n18. Stale exit callback from a replaced proxy")
+load_script()
+fire("https://youtu.be/x")
+kill_proxies()
+local stale = exit_callbacks[#exit_callbacks]
+last_exit(false, {status = 1}, nil) -- restarts it
+local before18 = #spawned
+stale(false, {status = 1}, nil) -- same callback again: now stale
+check("stale callback ignored", #spawned == before18, "spawned=" .. #spawned)
+
+kill_proxies()
 print("")
 if failures == 0 then
     print("ALL LUA TESTS PASSED")
