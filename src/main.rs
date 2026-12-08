@@ -51,6 +51,12 @@ struct StartMitm {
     #[argh(switch)]
     generate_ca: bool,
 
+    /// before starting, replace the CA at -c/-k unless --generate-ca made it.
+    /// Older installs made it with openssl, and on macOS (whose openssl is
+    /// LibreSSL) such a CA can be one mpv's TLS rejects outright.
+    #[argh(switch)]
+    upgrade_ca: bool,
+
     /// exit when the process with this pid exits; mpv passes its own pid so a
     /// crashed or killed mpv does not leave the proxy running forever
     #[argh(option)]
@@ -133,6 +139,10 @@ fn await_file(path: &str, timeout_secs: u64) -> bool {
     false
 }
 
+/// Common name of every CA `--generate-ca` makes; how `--upgrade-ca` tells
+/// them apart from CAs made any other way.
+const CA_NAME: &str = "http-ytproxy local CA";
+
 /// Generate a self-signed CA for the proxy to mint leaf certificates from.
 ///
 /// ECDSA P-256, which every TLS stack mpv may be built with (OpenSSL, GnuTLS,
@@ -143,7 +153,7 @@ fn generate_ca() -> Result<(String, String), hudsucker::rcgen::Error> {
     let mut params = CertificateParams::default();
     params
         .distinguished_name
-        .push(DnType::CommonName, "http-ytproxy local CA");
+        .push(DnType::CommonName, CA_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
@@ -154,6 +164,55 @@ fn generate_ca() -> Result<(String, String), hudsucker::rcgen::Error> {
     params.not_after = date_time_ymd(2049, 12, 31);
     let cert = params.self_signed(&key)?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Why the CA at these paths should be replaced, or `None` if it is one
+/// `--generate-ca` made and both halves still load.
+fn ca_needs_upgrade(cert_file: &str, key_file: &str) -> Option<String> {
+    let cert_pem = match std::fs::read_to_string(cert_file) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("cannot read {}: {}", cert_file, e)),
+    };
+    let key_pem = match std::fs::read_to_string(key_file) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("cannot read {}: {}", key_file, e)),
+    };
+    use hudsucker::rustls::pki_types::{pem::PemObject, CertificateDer};
+    let der = match CertificateDer::from_pem_slice(cert_pem.as_bytes()) {
+        Ok(d) => d,
+        Err(e) => return Some(format!("unreadable CA certificate: {:?}", e)),
+    };
+    // The name sits in the DER as a plain UTF8String, so a byte search finds
+    // it without a full X.509 parser.
+    let marker = CA_NAME.as_bytes();
+    if !der.windows(marker.len()).any(|w| w == marker) {
+        return Some("CA not made by --generate-ca".to_string());
+    }
+    let key = match KeyPair::from_pem(&key_pem) {
+        Ok(k) => k,
+        Err(e) => return Some(format!("unreadable CA key: {}", e)),
+    };
+    // A key from another pair still loads, and only shows up later as
+    // certificates nothing will verify. The cert embeds its public key, so
+    // look for this key's there.
+    let public = key.public_key_raw();
+    if !der.windows(public.len()).any(|w| w == public) {
+        return Some("CA key does not belong to the certificate".to_string());
+    }
+    if let Err(e) = Issuer::from_ca_cert_pem(&cert_pem, key) {
+        return Some(format!("CA does not load: {}", e));
+    }
+    None
+}
+
+/// Write a fresh CA to `cert_file` and `key_file`.
+fn write_new_ca(cert_file: &str, key_file: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (cert_pem, key_pem) = generate_ca()?;
+    // A key left over from an older pair would not match the new cert.
+    let _ = std::fs::remove_file(key_file);
+    write_private(key_file, &key_pem)?;
+    std::fs::write(cert_file, cert_pem)?;
+    Ok(())
 }
 
 /// Write `contents` to `path`, readable by the owner only on Unix: it is the
@@ -281,13 +340,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.generate_ca {
-        let (cert_pem, key_pem) = generate_ca()?;
-        // A key left over from an older pair would not match the new cert.
-        let _ = std::fs::remove_file(&args.key_file);
-        write_private(&args.key_file, &key_pem)?;
-        std::fs::write(&args.cert_file, cert_pem)?;
+        write_new_ca(&args.cert_file, &args.key_file)?;
         info!(cert = %args.cert_file, key = %args.key_file, "generated a new CA");
         return Ok(());
+    }
+
+    if args.upgrade_ca {
+        if let Some(reason) = ca_needs_upgrade(&args.cert_file, &args.key_file) {
+            // Only this mpv trusts the CA, and it reads cert.pem afresh for
+            // every file, so replacing it here breaks nothing.
+            warn!(%reason, "replacing the CA");
+            if let Err(e) = write_new_ca(&args.cert_file, &args.key_file) {
+                warn!(error = %e, "could not replace the CA; keeping the old one");
+            }
+        }
     }
 
     if let Some(pid) = args.parent_pid {
@@ -361,6 +427,43 @@ mod tests {
     fn zero_chunk_leaves_ranges_alone() {
         let value = HeaderValue::from_static("bytes=0-");
         assert_eq!(widen_range(&value, 0), None);
+    }
+
+    #[test]
+    fn upgrade_keeps_a_generated_ca_and_replaces_others() {
+        let dir = std::env::temp_dir().join(format!("ytproxy-ca-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem").to_string_lossy().into_owned();
+        let key = dir.join("key.pem").to_string_lossy().into_owned();
+
+        write_new_ca(&cert, &key).unwrap();
+        assert_eq!(ca_needs_upgrade(&cert, &key), None);
+
+        // A CA under any other name, as openssl req -subj made them.
+        let other_key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "hostname.example.com");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        std::fs::write(&cert, params.self_signed(&other_key).unwrap().pem()).unwrap();
+        std::fs::write(&key, other_key.serialize_pem()).unwrap();
+        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("not made by"));
+
+        std::fs::write(&key, "garbage").unwrap();
+        write_new_ca(&cert, &key).unwrap();
+        std::fs::write(&key, "garbage").unwrap();
+        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("key"));
+
+        // Two generated CAs: each half fine, but not a pair.
+        let other = dir.join("other").to_string_lossy().into_owned();
+        write_new_ca(&cert, &key).unwrap();
+        write_new_ca(&other, &format!("{}.key", other)).unwrap();
+        std::fs::copy(format!("{}.key", other), &key).unwrap();
+        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("does not belong"));
+
+        std::fs::remove_file(&cert).unwrap();
+        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("cannot read"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
