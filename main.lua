@@ -208,6 +208,10 @@ local function launch(port)
         -- The proxy exits by itself if this mpv dies without cleaning up
         -- (crash, kill -9, Task Manager), instead of lingering forever.
         "--parent-pid", tostring(utils.getpid()),
+        -- Replace a CA this binary did not make. Installs from before
+        -- --generate-ca used openssl, and on macOS, where openssl is
+        -- LibreSSL, mpv's TLS can reject such a CA outright.
+        "--upgrade-ca",
     }
 
     generation = generation + 1

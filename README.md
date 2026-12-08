@@ -96,8 +96,10 @@ no trust beyond this install. You can skip that last step: `main.lua` generates
 the pair itself on first use if either file is missing, so deleting both is
 also how to replace a damaged CA.
 
-A CA you made with `openssl req -x509 -nodes ...` keeps working; the key just
-has to be unencrypted, because rustls has no passphrase support.
+A CA made any other way, such as with `openssl req -x509` by older versions of
+the installers, is replaced automatically: `main.lua` starts the proxy with
+`--upgrade-ca`. On macOS the system `openssl` is LibreSSL, and a CA made with it
+was rejected by mpv's TLS with nothing more than `tls: Unknown error`.
 
 ## Usage
 
@@ -144,6 +146,7 @@ history scripts such as memo replay.
 | `-r` | `10485760` | Chunk size in bytes |
 | `--ready-file` | — | File to write the bound port into once listening, or `error: <reason>` if startup fails |
 | `--generate-ca` | — | Write a new CA to `-c`/`-k` and exit |
+| `--upgrade-ca` | — | Before starting, replace the CA at `-c`/`-k` unless `--generate-ca` made it and its key matches |
 | `--await-file` | — | Block until that file exists, then exit |
 | `--await-timeout` | `5` | Seconds `--await-file` waits |
 | `--parent-pid` | — | Exit, removing the ready file, once this process exits |

@@ -324,15 +324,17 @@ check("proxy started with the generated CA", (props["http-proxy"] or ""):match("
 print("\n13. Failed launch is not retried on every file")
 local broken = INSTALL .. "/broken"
 os.execute("rm -rf '" .. broken .. "' && mkdir -p '" .. broken .. "' && cp '" .. INSTALL ..
-           "/http-ytproxy' '" .. INSTALL .. "/cert.pem' '" .. broken .. "/' && echo garbage > '" ..
-           broken .. "/key.pem'")
+           "/http-ytproxy' '" .. INSTALL .. "/key.pem' '" .. broken .. "/' && mkdir '" ..
+           broken .. "/cert.pem'")
+-- cert.pem is a directory: unreadable, and --upgrade-ca cannot write over it
+-- either, so this proxy genuinely cannot start, even as root.
 script_opts_native = {["http-ytproxy-install-dir"] = broken}
 load_script()
 fire("https://youtu.be/x")
 check("first file tried to launch", #spawned == 1, "spawned=" .. #spawned)
 check("http-proxy left unset", props["http-proxy"] == nil, tostring(props["http-proxy"]))
 local why = table.concat(errors, "\n")
-check("the proxy's own reason is shown", why:find("bad key") ~= nil, why)
+check("the proxy's own reason is shown", why:find("cannot read") ~= nil, why)
 local t0 = os.time()
 fire("https://youtu.be/y")
 check("second file did not launch again", #spawned == 1, "spawned=" .. #spawned)
@@ -424,6 +426,22 @@ last_exit(false, {status = 1}, nil) -- restarts it
 local before18 = #spawned
 stale(false, {status = 1}, nil) -- same callback again: now stale
 check("stale callback ignored", #spawned == before18, "spawned=" .. #spawned)
+
+-- 19. A CA made by openssl, as older installs did, is replaced on launch
+print("\n19. openssl-made CA is replaced by a generated one")
+local legacy = INSTALL .. "/legacy"
+os.execute("rm -rf '" .. legacy .. "' && mkdir -p '" .. legacy .. "' && cp '" .. INSTALL ..
+           "/http-ytproxy' '" .. legacy .. "/' && openssl req -x509 -newkey rsa:2048 -nodes -keyout '" ..
+           legacy .. "/key.pem' -out '" .. legacy .. "/cert.pem' -days 1 -subj /CN=hostname.example.com 2>/dev/null")
+script_opts_native = {["http-ytproxy-install-dir"] = legacy}
+load_script()
+fire("https://youtu.be/x")
+check("proxy started", port_of(props["http-proxy"]) ~= nil, table.concat(errors, "; "))
+local pf = io.popen("openssl x509 -in '" .. legacy .. "/cert.pem' -noout -subject")
+local subject = pf:read("*a")
+pf:close()
+check("CA replaced with a generated one", subject:find("http%-ytproxy local CA") ~= nil, subject)
+script_opts_native = nil
 
 kill_proxies()
 print("")
