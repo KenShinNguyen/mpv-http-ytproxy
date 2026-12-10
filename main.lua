@@ -67,6 +67,9 @@ local starting = false
 -- cleared on end-file. A proxy that dies while this is set has to be brought
 -- back at once, not on the next file.
 local file_uses_proxy = false
+-- The global values init() replaced for the current file, so
+-- leave_hls_direct() can put them back.
+local saved_options = nil
 -- Bumped by every launch, so the exit callback of a proxy that has already
 -- been replaced does not act on its successor's behalf.
 local generation = 0
@@ -363,6 +366,11 @@ local function init()
         end
     end
 
+    saved_options = {
+        ["http-proxy"] = mp.get_property("http-proxy") or "",
+        ["tls-ca-file"] = mp.get_property("tls-ca-file") or "",
+        ["tls-verify"] = mp.get_property("tls-verify"),
+    }
     -- File-local: mpv restores the previous values when this file ends, so a
     -- local file, a Twitch stream or anything else played afterwards goes out
     -- directly instead of through the proxy with only its CA trusted.
@@ -380,11 +388,47 @@ local function init()
     end
 end
 
+-- HLS formats (YouTube's 616 "Premium" 1080p, live streams) are fetched as
+-- many small segment files, not with Range requests, so the proxy has nothing
+-- to speed up. On macOS they also break through it: playback stalled after a
+-- few seconds and the reload could not even fetch the playlist ("Error reading
+-- HTTP response: End of file"), while the same video played fine direct. On
+-- Windows the same format plays fine through the proxy, so only macOS skips it.
+local function is_hls(stream)
+    return stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true) ~= nil
+        or stream:find("%.m3u8") ~= nil
+end
+
+-- Runs after ytdl_hook has picked the format and rewritten
+-- stream-open-filename, which init() cannot wait for (the proxy has to be up
+-- while yt-dlp extracts). If an HLS format was picked, the whole file goes
+-- direct, the DASH audio track included: mpv has one http-proxy per file.
+local function leave_hls_direct()
+    if not file_uses_proxy or not saved_options then
+        return
+    end
+    if mp.get_property("platform") ~= "darwin" then
+        return
+    end
+    if not is_hls(mp.get_property("stream-open-filename") or "") then
+        return
+    end
+    for name, value in pairs(saved_options) do
+        if value ~= nil then
+            mp.set_property("file-local-options/" .. name, value)
+        end
+    end
+    file_uses_proxy = false
+    msg.info("HLS stream: playing without http-ytproxy")
+end
+
 -- A hook, not the start-file event: events reach scripts asynchronously, so
 -- with start-file mpv could already be opening the stream before http-proxy
 -- was set. on_load blocks loading until it returns. Priority 9 runs it ahead
 -- of ytdl_hook (10), so the proxy is up while yt-dlp is still extracting.
 mp.add_hook("on_load", 9, init)
+-- ytdl_hook runs at 10.
+mp.add_hook("on_load", 11, leave_hls_direct)
 
 mp.register_event("end-file", function()
     file_uses_proxy = false

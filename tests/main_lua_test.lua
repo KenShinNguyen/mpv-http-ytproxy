@@ -34,8 +34,14 @@ mp.register_event = function(name, fn) events[name] = fn end
 mp.get_property_number = function(name) return tonumber(props[name]) end
 mp.commandv = function(...) commands[#commands + 1] = table.concat({...}, " ") end
 mp.add_hook = function(name, priority, fn)
-    hook = {name = name, priority = priority}
-    mp.__handler = fn
+    -- The hook that starts the proxy runs ahead of ytdl_hook (10); the one
+    -- that checks the format ytdl_hook picked runs after it.
+    if priority < 10 then
+        hook = {name = name, priority = priority}
+        mp.__handler = fn
+    else
+        mp.__after_ytdl = {name = name, priority = priority, fn = fn}
+    end
 end
 
 mp.command_native = function(t)
@@ -111,6 +117,7 @@ local function load_script()
     spawned = {}
     errors = {}
     mp.__handler = nil
+    mp.__after_ytdl = nil
     package.loaded["main"] = nil
     dofile(INSTALL .. "/main.lua")
 end
@@ -125,6 +132,7 @@ local function fire(url, stream)
     props["path"] = url
     props["stream-open-filename"] = stream or url
     mp.__handler()
+    if mp.__after_ytdl then mp.__after_ytdl.fn() end
 end
 
 -- 1. YouTube URL starts the proxy and configures mpv
@@ -247,6 +255,29 @@ end
 print("\n8d. Works whether or not ytdl_hook already ran")
 fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/x")
 check("proxied", props["http-proxy"] ~= nil)
+
+-- 8d2. HLS formats go direct: the proxy only speeds up Range requests and
+-- stalls HLS playback
+print("\n8d2. HLS format picked by ytdl_hook -> no proxy on macOS only")
+check("format check registered after ytdl_hook",
+      mp.__after_ytdl and mp.__after_ytdl.name == "on_load" and mp.__after_ytdl.priority > 10)
+local HLS_EDL = "edl://!no_clip;%120%https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/itag/616/playlist/index.m3u8;" ..
+    "!new_stream;%30%https://rr1.googlevideo.com/videoplayback?itag=251"
+props["tls-verify"] = "yes"
+props["platform"] = "windows"
+fire("https://www.youtube.com/watch?v=x", HLS_EDL)
+check("Windows: HLS still proxied", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
+      tostring(props["http-proxy"]))
+props["platform"] = "darwin"
+fire("https://www.youtube.com/watch?v=x", HLS_EDL)
+check("HLS: http-proxy back to unset", (props["http-proxy"] or "") == "", tostring(props["http-proxy"]))
+check("HLS: proxy CA no longer the trust store", props["tls-ca-file"] ~= INSTALL .. "/cert.pem", tostring(props["tls-ca-file"]))
+check("HLS: tls-verify still yes", props["tls-verify"] == "yes", tostring(props["tls-verify"]))
+fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/videoplayback?itag=248")
+check("next DASH file is proxied again", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
+      tostring(props["http-proxy"]))
+props["tls-verify"] = nil
+props["platform"] = nil
 
 -- 8e. ytdl-raw-options proxy, and lookalike keys that are not one
 print("\n8e. ytdl-raw-options proxy detection")
