@@ -6,7 +6,7 @@ set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 lua=${LUA:-lua5.2}
-binary="$repo/target/release/http-ytproxy"
+binary="${YTPROXY_BIN:-$repo/target/release/http-ytproxy}"
 
 if [ ! -x "$binary" ]; then
     echo "build the release binary first: cargo build --release" >&2

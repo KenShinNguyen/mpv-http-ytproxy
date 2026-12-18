@@ -623,7 +623,11 @@ name = "http-ytproxy"
 version = "0.1.0"
 dependencies = [
  "argh",
+ "futures-util",
+ "http-body-util",
  "hudsucker",
+ "hyper-rustls",
+ "hyper-util",
  "libc",
  "tokio",
  "tracing",

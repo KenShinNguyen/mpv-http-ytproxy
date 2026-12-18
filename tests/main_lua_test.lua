@@ -14,6 +14,9 @@ local script_directory = INSTALL
 local errors = {}
 
 local mp = {}
+local clock, tick, after_end = 0
+mp.get_time = function() return clock end
+mp.add_periodic_timer = function(_, fn) tick = fn end
 mp.get_script_directory = function() return script_directory end
 mp.get_property = function(name) return props[name] end
 mp.set_property = function(name, value)
@@ -36,6 +39,7 @@ mp.commandv = function(...) commands[#commands + 1] = table.concat({...}, " ") e
 mp.add_hook = function(name, priority, fn)
     -- The hook that starts the proxy runs ahead of ytdl_hook (10); the one
     -- that checks the format ytdl_hook picked runs after it.
+    if name == "on_after_end_file" then after_end = fn; return end
     if priority < 10 then
         hook = {name = name, priority = priority}
         mp.__handler = fn
@@ -212,7 +216,7 @@ script_opts_native = nil
 load_script()
 fire("https://youtu.be/x")
 local first_port = (props["http-proxy"] or ""):match("(%d+)$")
-os.execute("pkill -f 'http-ytproxy.*ready-port' >/dev/null 2>&1")
+os.execute("pkill -f '^" .. INSTALL .. "/http-ytproxy ' >/dev/null 2>&1")
 os.execute("sleep 0.3")
 events["end-file"]() -- stopped playing first, so the restart can wait
 exit_callbacks[1](false, {status = 1}, nil) -- mpv delivers the exit callback
@@ -256,9 +260,7 @@ print("\n8d. Works whether or not ytdl_hook already ran")
 fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/x")
 check("proxied", props["http-proxy"] ~= nil)
 
--- 8d2. HLS formats go direct: the proxy only speeds up Range requests and
--- stalls HLS playback
-print("\n8d2. HLS format picked by ytdl_hook -> no proxy on macOS only")
+print("\n8d2. HLS VOD prefetch and per-entry fallback")
 check("format check registered after ytdl_hook",
       mp.__after_ytdl and mp.__after_ytdl.name == "on_load" and mp.__after_ytdl.priority > 10)
 local HLS_EDL = "edl://!no_clip;%120%https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/itag/616/playlist/index.m3u8;" ..
@@ -269,13 +271,49 @@ fire("https://www.youtube.com/watch?v=x", HLS_EDL)
 check("Windows: HLS still proxied", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
       tostring(props["http-proxy"]))
 props["platform"] = "darwin"
-fire("https://www.youtube.com/watch?v=x", HLS_EDL)
+props["playlist-pos"], props["playlist/0/id"] = 0, 10
+local page = "https://www.youtube.com/watch?v=x"
+fire(page, HLS_EDL)
+check("macOS 616 via proxy", props["http-proxy"]:find("127.0.0.1",1,true))
+check("default depth", spawned[1]:find("%-%-hls%-prefetch' '3'"))
+props["duration"], props["time-pos"], props["paused-for-cache"] = 300, 42, true
+props.pause = true
+tick(); clock = 10; tick()
+check("intentional pause does not reload", #commands == 0)
+props.pause = false
+tick(); clock = 17; tick()
+check("stalled HLS replays current entry", commands[1] == "playlist-play-index current")
+fire(page, HLS_EDL)
+check("direct fallback resumes", props.start == "42")
+props["duration"], props["time-pos"], props["paused-for-cache"] = nil, nil, nil
 check("HLS: http-proxy back to unset", (props["http-proxy"] or "") == "", tostring(props["http-proxy"]))
 check("HLS: proxy CA no longer the trust store", props["tls-ca-file"] ~= INSTALL .. "/cert.pem", tostring(props["tls-ca-file"]))
 check("HLS: tls-verify still yes", props["tls-verify"] == "yes", tostring(props["tls-verify"]))
 fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/videoplayback?itag=248")
 check("next DASH file is proxied again", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
       tostring(props["http-proxy"]))
+props["playlist/0/id"] = 11
+fire(page, HLS_EDL)
+check("same URL, different entry tries proxy", props["http-proxy"] ~= "")
+events["end-file"]({reason="error"}); after_end()
+check("manifest error retries directly", #commands == 2)
+fire(page, HLS_EDL)
+events["end-file"]({reason="error"}); after_end()
+check("direct failure cannot loop", #commands == 2)
+props["playlist/0/id"] = 12
+fire(page, HLS_EDL:gsub("/itag/616/", "/source/yt_live_broadcast/"))
+check("macOS live still direct", props["http-proxy"] == "")
+fire(page, HLS_EDL)
+events["end-file"]({reason="eof"}); after_end()
+check("normal EOF ignored", #commands == 2)
+script_opts_native = {["http-ytproxy-hls-prefetch"]="0"}
+load_script()
+props.platform="darwin"
+fire(page,HLS_EDL)
+check("zero bypasses HLS", props["http-proxy"] == "")
+fire(page)
+check("zero still proxies DASH", props["http-proxy"] ~= "")
+script_opts_native = nil
 props["tls-verify"] = nil
 props["platform"] = nil
 
@@ -376,7 +414,7 @@ local function last_exit(...)
     return exit_callbacks[#exit_callbacks](...)
 end
 local function kill_proxies()
-    os.execute("pkill -f 'http-ytproxy -c' >/dev/null 2>&1")
+    os.execute("pkill -f '^" .. INSTALL .. "/http-ytproxy ' >/dev/null 2>&1")
     os.execute("sleep 0.3")
 end
 local function port_of(url) return (url or ""):match("127%.0%.0%.1:(%d+)") end

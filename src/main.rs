@@ -1,7 +1,9 @@
+mod hls;
+
 use argh::FromArgs;
 use hudsucker::{
     certificate_authority::RcgenAuthority,
-    hyper::{header::HeaderValue, Request},
+    hyper::{header::HeaderValue, Request, Response},
     rcgen::{
         date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
@@ -31,6 +33,10 @@ struct StartMitm {
     /// range header chunk
     #[argh(option, short = 'r', default = "10485760")]
     http_chunk_size: u64,
+
+    /// number of YouTube VOD segments to prefetch (0 disables, maximum 4)
+    #[argh(option, default = "3")]
+    hls_prefetch: usize,
 
     /// file to write the bound port into once the proxy is listening; callers
     /// can watch for it instead of guessing when the port is up
@@ -90,16 +96,26 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
 
 #[derive(Clone)]
 struct RangeWidener {
+    hls: hls::Prefetch,
+    manifest: bool,
     http_chunk_size: u64,
 }
 
-impl HttpHandler for RangeWidener {
-    async fn handle_request(
-        &mut self,
-        _ctx: &HttpContext,
-        mut req: Request<Body>,
-    ) -> RequestOrResponse {
-        debug!(method = %req.method(), uri = %req.uri(), "request");
+impl RangeWidener {
+    async fn route(&mut self, mut req: Request<Body>) -> RequestOrResponse {
+        debug!(method = %req.method(), "request");
+        self.manifest = hls::manifest(req.uri()) && req.method() == "GET";
+        if self.manifest {
+            // The client can decode an identity playlist. Avoid gzipped URLs.
+            req.headers_mut().remove("accept-encoding");
+            return req.into();
+        }
+        if hls::media(req.uri()) && (self.hls.known(req.uri()) || hls::fragment(req.uri())) {
+            if let Some(reply) = self.hls.segment(&req).await {
+                return reply.into();
+            }
+            return req.into();
+        }
         if let Some(newrange) = req
             .headers()
             .get("Range")
@@ -109,6 +125,20 @@ impl HttpHandler for RangeWidener {
             req.headers_mut().insert("Range", newrange);
         }
         req.into()
+    }
+}
+
+impl HttpHandler for RangeWidener {
+    async fn handle_request(&mut self, _: &HttpContext, req: Request<Body>) -> RequestOrResponse {
+        self.route(req).await
+    }
+
+    async fn handle_response(&mut self, _: &HttpContext, res: Response<Body>) -> Response<Body> {
+        if self.manifest {
+            self.hls.observe(res)
+        } else {
+            res
+        }
     }
 }
 
@@ -151,9 +181,7 @@ const CA_NAME: &str = "http-ytproxy local CA";
 fn generate_ca() -> Result<(String, String), hudsucker::rcgen::Error> {
     let key = KeyPair::generate()?;
     let mut params = CertificateParams::default();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, CA_NAME);
+    params.distinguished_name.push(DnType::CommonName, CA_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
@@ -360,6 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch_parent(pid, args.ready_file.clone());
     }
 
+    let hls = hls::Prefetch::new(args.hls_prefetch)?;
     let (ca, listener) = match setup(&args).await {
         Ok(v) => v,
         Err(e) => {
@@ -388,6 +417,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_rustls_connector(aws_lc_rs::default_provider())
         .with_http_handler(RangeWidener {
             http_chunk_size: args.http_chunk_size,
+            hls,
+            manifest: false,
         })
         .build()?;
 
@@ -442,11 +473,15 @@ mod tests {
         // A CA under any other name, as openssl req -subj made them.
         let other_key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, "hostname.example.com");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "hostname.example.com");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         std::fs::write(&cert, params.self_signed(&other_key).unwrap().pem()).unwrap();
         std::fs::write(&key, other_key.serialize_pem()).unwrap();
-        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("not made by"));
+        assert!(ca_needs_upgrade(&cert, &key)
+            .unwrap()
+            .contains("not made by"));
 
         std::fs::write(&key, "garbage").unwrap();
         write_new_ca(&cert, &key).unwrap();
@@ -458,10 +493,14 @@ mod tests {
         write_new_ca(&cert, &key).unwrap();
         write_new_ca(&other, &format!("{}.key", other)).unwrap();
         std::fs::copy(format!("{}.key", other), &key).unwrap();
-        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("does not belong"));
+        assert!(ca_needs_upgrade(&cert, &key)
+            .unwrap()
+            .contains("does not belong"));
 
         std::fs::remove_file(&cert).unwrap();
-        assert!(ca_needs_upgrade(&cert, &key).unwrap().contains("cannot read"));
+        assert!(ca_needs_upgrade(&cert, &key)
+            .unwrap()
+            .contains("cannot read"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -523,7 +562,11 @@ mod tests {
     #[test]
     fn wait_for_exit_returns_once_the_process_is_gone() {
         let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+            .args(if cfg!(windows) {
+                &["/C", "exit"][..]
+            } else {
+                &[][..]
+            })
             .spawn()
             .unwrap();
         let pid = child.id();

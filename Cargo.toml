@@ -13,12 +13,16 @@ argh = "0.1"
 # rustls + rcgen by default, no OpenSSL anywhere in the tree, so the build needs
 # nothing installed beyond a Rust toolchain on every platform.
 hudsucker = "0.25"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["webpki-tokio", "http1", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dependencies.tokio]
 version = "1"
-features = ["macros", "rt-multi-thread", "net"]
+features = ["macros", "rt-multi-thread", "net", "time", "sync"]
 
 # Standalone package, not a member of anything. Without this, cargo searches
 # parent directories for a workspace root, and an unrelated Cargo.toml sitting

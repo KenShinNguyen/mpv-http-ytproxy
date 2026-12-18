@@ -5,6 +5,7 @@ local utils = require 'mp.utils'
 -- --script-opts=http-ytproxy-log-level=debug
 local opts = {
     ["chunk-size"] = 10485760,
+    ["hls-prefetch"] = 3,
     ["log-level"] = "warn",
     ["install-dir"] = "",
     -- Extra hosts to route through the proxy, comma-separated, e.g. a private
@@ -13,6 +14,8 @@ local opts = {
     ["extra-hosts"] = "",
 }
 require('mp.options').read_options(opts, "http-ytproxy")
+
+local depth = math.max(0, math.min(4, math.floor(opts["hls-prefetch"])))
 
 -- mp.get_script_directory() only returns a path when mpv loaded this as a
 -- script *directory* (scripts/http-ytproxy/main.lua). Installed as a lone
@@ -68,7 +71,7 @@ local starting = false
 -- back at once, not on the next file.
 local file_uses_proxy = false
 -- The global values init() replaced for the current file, so
--- leave_hls_direct() can put them back.
+-- route_hls() can put them back.
 local saved_options = nil
 -- Bumped by every launch, so the exit callback of a proxy that has already
 -- been replaced does not act on its successor's behalf.
@@ -202,6 +205,7 @@ local function launch(port)
         "-c", script_dir .. "/cert.pem",
         "-k", script_dir .. "/key.pem",
         "-r", tostring(opts["chunk-size"]),
+        "--hls-prefetch", tostring(depth),
         -- Port 0 lets the OS pick a free one, so a second mpv or anything
         -- already holding a fixed port can no longer collide with us. A
         -- restart asks for the port mpv is already pointed at instead.
@@ -388,50 +392,98 @@ local function init()
     end
 end
 
--- HLS formats (YouTube's 616 "Premium" 1080p, live streams) are fetched as
--- many small segment files, not with Range requests, so the proxy has nothing
--- to speed up. On macOS they also break through it: playback stalled after a
--- few seconds and the reload could not even fetch the playlist ("Error reading
--- HTTP response: End of file"), while the same video played fine direct. On
--- Windows the same format plays fine through the proxy, so only macOS skips it.
-local function is_hls(stream)
-    return stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true) ~= nil
-        or stream:find("%.m3u8") ~= nil
+-- A decision is scoped to a playlist entry, not a URL. Two occurrences of
+-- the same video are independent, while "playlist-play-index current" keeps
+-- the id across a reload (including Smart Streaming retries).
+local active_hls, direct_id, failed_hls
+local function current_id()
+    local pos = mp.get_property_number("playlist-pos")
+    if pos and pos >= 0 then
+        return mp.get_property_number("playlist/" .. pos .. "/id")
+    end
 end
 
--- Runs after ytdl_hook has picked the format and rewritten
--- stream-open-filename, which init() cannot wait for (the proxy has to be up
--- while yt-dlp extracts). If an HLS format was picked, the whole file goes
--- direct, the DASH audio track included: mpv has one http-proxy per file.
-local function leave_hls_direct()
-    if not file_uses_proxy or not saved_options then
-        return
+local function fallback(entry)
+    if shutting_down or not entry or not entry.id or entry.id == direct_id
+        or entry.id ~= current_id() then return end
+    direct_id = entry.id
+    active_hls = nil
+    file_uses_proxy = false
+    if entry.pos then resume = {path = entry.path, pos = entry.pos} end
+    msg.warn("HLS failed through proxy; retrying this entry directly")
+    mp.commandv("playlist-play-index", "current")
+end
+
+local function route_hls()
+    active_hls, failed_hls = nil, nil
+    local id = current_id()
+    if id ~= direct_id then direct_id = nil end
+    if not file_uses_proxy or not saved_options then return end
+
+    local stream = mp.get_property("stream-open-filename") or ""
+    local manifest = stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true)
+    if not manifest and not stream:find("%.m3u8") then return end
+    local live = stream:find("yt_live_broadcast", 1, true) or stream:find("/live/1/", 1, true)
+    local vod = stream:find("/itag/616/", 1, true) or stream:find("itag=616%f[%D]")
+    local output = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
+    if type(output) == "table" and type(output.stdout) == "string" then
+        local data = utils.parse_json(output.stdout)
+        if type(data) == "table" then
+            live = live or data.is_live or data.live_status == "is_live"
+            vod = vod or data.is_live == false or data.live_status == "not_live"
+                or data.live_status == "was_live"
+        end
     end
-    if mp.get_property("platform") ~= "darwin" then
-        return
-    end
-    if not is_hls(mp.get_property("stream-open-filename") or "") then
+
+    -- Keep the old macOS bypass for unknown HLS and live feeds. An explicit
+    -- zero disables HLS proxying on every platform, without disabling DASH.
+    local candidate = manifest and vod and not live
+    local bypass = depth == 0 or (id and id == direct_id)
+        or (mp.get_property("platform") == "darwin" and not candidate)
+    if not bypass then
+        if candidate then
+            active_hls = {id = id, path = mp.get_property("path")}
+            msg.info("HLS VOD: proxy enabled, lookahead " .. depth)
+        end
         return
     end
     for name, value in pairs(saved_options) do
-        if value ~= nil then
-            mp.set_property("file-local-options/" .. name, value)
-        end
+        mp.set_property("file-local-options/" .. name, value)
     end
     file_uses_proxy = false
     msg.info("HLS stream: playing without http-ytproxy")
 end
 
--- A hook, not the start-file event: events reach scripts asynchronously, so
--- with start-file mpv could already be opening the stream before http-proxy
--- was set. on_load blocks loading until it returns. Priority 9 runs it ahead
--- of ytdl_hook (10), so the proxy is up while yt-dlp is still extracting.
-mp.add_hook("on_load", 9, init)
--- ytdl_hook runs at 10.
-mp.add_hook("on_load", 11, leave_hls_direct)
+-- Fall back before the normal 10s reload timer. A seek or intentional pause
+-- must not make the player jump back to the last sampled position.
+mp.add_periodic_timer(1, function()
+    local entry = active_hls
+    if not entry or not entry.id or entry.id ~= current_id() then return end
+    local pos = mp.get_property_number("time-pos")
+    if pos and (mp.get_property_number("duration") or 0) > 0 then entry.pos = pos end
+    if mp.get_property_native("pause") or mp.get_property_native("seeking")
+        or mp.get_property_native("eof-reached") or not mp.get_property_native("paused-for-cache") then
+        entry.stalled = nil
+        return
+    end
+    entry.stalled = entry.stalled or mp.get_time()
+    if mp.get_time() - entry.stalled >= 6 then fallback(entry) end
+end)
 
-mp.register_event("end-file", function()
+mp.add_hook("on_load", 9, init)
+mp.add_hook("on_load", 11, route_hls)
+
+mp.register_event("end-file", function(event)
+    failed_hls = event and event.reason == "error" and active_hls or nil
+    active_hls = nil
     file_uses_proxy = false
+end)
+
+-- Run before mpv advances the playlist, even if the manifest never opened.
+mp.add_hook("on_after_end_file", 5, function()
+    local entry = failed_hls
+    failed_hls = nil
+    fallback(entry)
 end)
 
 mp.register_event("shutdown", function()
