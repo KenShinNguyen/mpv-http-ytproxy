@@ -14,6 +14,14 @@ local script_directory = INSTALL
 local errors = {}
 
 local mp = {}
+local show_stats, osd
+mp.add_key_binding = function(_,_,fn) show_stats = fn end
+mp.osd_message = function(message) osd = message end
+mp.set_property_native = function(name, value)
+    local bare = name:match("^file%-local%-options/(.+)$")
+    file_local[bare] = true
+    props[bare] = value
+end
 local clock, tick, after_end = 0
 mp.get_time = function() return clock end
 mp.add_periodic_timer = function(_, fn) tick = fn end
@@ -275,7 +283,13 @@ props["playlist-pos"], props["playlist/0/id"] = 0, 10
 local page = "https://www.youtube.com/watch?v=x"
 fire(page, HLS_EDL)
 check("macOS 616 via proxy", props["http-proxy"]:find("127.0.0.1",1,true))
-check("default depth", spawned[1]:find("%-%-hls%-prefetch' '3'"))
+check("default depth", spawned[1]:find("%-%-hls%-prefetch' '4'"))
+check("Safari supplements default clients", props["ytdl-raw-options"]["extractor-args"] == "youtube:player_client=default,web_safari")
+local stats = assert(io.open(INSTALL .. "/.ready-port-" .. self_pid .. ".stats", "w"))
+stats:write("8 10 2 3 1\n")
+stats:close()
+show_stats()
+check("F8 HLS metrics", osd:find("8/10 (80.0%)",1,true) and osd:find("Đang tải 2",1,true), osd)
 props["duration"], props["time-pos"], props["paused-for-cache"] = 300, 42, true
 props.pause = true
 tick(); clock = 10; tick()
@@ -313,6 +327,15 @@ fire(page,HLS_EDL)
 check("zero bypasses HLS", props["http-proxy"] == "")
 fire(page)
 check("zero still proxies DASH", props["http-proxy"] ~= "")
+load_script()
+props["ytdl-raw-options"] = {["extractor-args"]="youtube:player_client=web",["cookies-from-browser"]="brave"}
+fire(page)
+check("explicit extractor settings preserved", props["ytdl-raw-options"]["extractor-args"] == "youtube:player_client=web")
+props["ytdl-raw-options"] = {["cookies-from-browser"]="brave"}
+fire(page)
+check("cookies preserved", props["ytdl-raw-options"]["cookies-from-browser"] == "brave")
+fire("https://yewtu.be/watch?v=x")
+check("no Safari on other domains", props["ytdl-raw-options"] == nil)
 script_opts_native = nil
 props["tls-verify"] = nil
 props["platform"] = nil

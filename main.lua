@@ -5,7 +5,8 @@ local utils = require 'mp.utils'
 -- --script-opts=http-ytproxy-log-level=debug
 local opts = {
     ["chunk-size"] = 10485760,
-    ["hls-prefetch"] = 3,
+    ["hls-prefetch"] = 4,
+    ["web-safari"] = true,
     ["log-level"] = "warn",
     ["install-dir"] = "",
     -- Extra hosts to route through the proxy, comma-separated, e.g. a private
@@ -330,6 +331,24 @@ local function user_has_proxy()
     return type(raw) == "table" and raw.proxy ~= nil and raw.proxy ~= ""
 end
 
+-- Add Safari alongside the normal clients only on YouTube. Preserve explicit
+-- extractor settings, cookies and the user's format selector.
+local function add_safari()
+    if not opts["web-safari"] or opts["web-safari"] == "no" then return end
+    local url = mp.get_property("stream-open-filename") or mp.get_property("path") or ""
+    if url:match("^edl://") then url = mp.get_property("path") or "" end
+    url = url:gsub("^ytdl://", "")
+    local host = (url:match("^https?://([^/:?#]+)") or ""):lower()
+    if not (host == "youtube.com" or host:match("%.youtube%.com$") or host == "youtu.be"
+        or host == "youtube-nocookie.com" or host:match("%.youtube%-nocookie%.com$")) then return end
+    local raw = mp.get_property_native("ytdl-raw-options", {}) or {}
+    if type(raw) ~= "table" or raw["extractor-args"] ~= nil then return end
+    local updated = {}
+    for name, value in pairs(raw) do updated[name] = value end
+    updated["extractor-args"] = "youtube:player_client=default,web_safari"
+    mp.set_property_native("file-local-options/ytdl-raw-options", updated)
+end
+
 local function init()
     file_uses_proxy = false
     -- Consumed by whichever file loads next, so a stale one never applies to
@@ -356,6 +375,7 @@ local function init()
         return
     end
 
+    add_safari()
     if not proxy_port then
         if starting or launch_failed then
             return
@@ -396,6 +416,24 @@ end
 -- the same video are independent, while "playlist-play-index current" keeps
 -- the id across a reload (including Smart Streaming retries).
 local active_hls, direct_id, failed_hls
+local stats_file = ready_file .. ".stats"
+mp.add_key_binding("F8", "proxy-stats", function()
+    local state = file_uses_proxy and "Proxy" or "Direct"
+    if active_hls then
+        state = "HLS · Proxy"
+        local f = io.open(stats_file, "r")
+        if f then
+            local line = f:read("*l") or ""
+            f:close()
+            local hits, total, busy, ahead, retries = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
+            if total and tonumber(total) > 0 then
+                state = state .. (" · Hit %s/%s (%.1f%%)\nĐang tải %s · Tải trước %s · Thử lại %s")
+                    :format(hits, total, 100 * tonumber(hits) / tonumber(total), busy, ahead, retries)
+            end
+        end
+    end
+    mp.osd_message(state .. (" · Cache %.1fs"):format(mp.get_property_number("demuxer-cache-duration") or 0), 4)
+end)
 local function current_id()
     local pos = mp.get_property_number("playlist-pos")
     if pos and pos >= 0 then
@@ -442,8 +480,9 @@ local function route_hls()
         or (mp.get_property("platform") == "darwin" and not candidate)
     if not bypass then
         if candidate then
+            os.remove(stats_file)
             active_hls = {id = id, path = mp.get_property("path")}
-            msg.info("HLS VOD: proxy enabled, lookahead " .. depth)
+            msg.info("HLS VOD: proxy enabled, max lookahead " .. depth)
         end
         return
     end
@@ -489,5 +528,6 @@ end)
 mp.register_event("shutdown", function()
     -- mpv stops the proxy on its way out; that exit is not a crash.
     shutting_down = true
+    os.remove(stats_file)
     os.remove(ready_file)
 end)

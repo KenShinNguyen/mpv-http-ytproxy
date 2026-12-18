@@ -156,7 +156,7 @@ play HLS directly. This leaves DASH proxying enabled on subsequent videos.
   byte-range and incomplete lists. The first matching GET starts downloads.
   Seeking replaces the lookahead window. Signed query strings are preserved.
   Credentials and custom headers are not copied to prefetched URLs.
-- The window holds up to 3 future segments by default (at most 4), limited
+- The window starts with 3 future segments and adapts between 1 and 4, limited
   to 8 MiB of payload each. After 30 seconds of inactivity the next request
   discards pending results. Nothing is cached on disk. Prefetch can consume
   additional bandwidth if playback stops or seeks frequently.
@@ -167,13 +167,37 @@ play HLS directly. This leaves DASH proxying enabled on subsequent videos.
   then goes direct. No format downgrade is requested. mpv may report an
   earlier open failure on exit even when the second attempt played successfully.
 
+### Adaptive HLS playback
+
+Press F8 (Fn+F8 on some Macs) for a four-second status display. Hits include
+in-flight requests reused by the player. The counters cover the current media
+playlist and refresh once a second. The temporary stats file contains numbers
+only. A high hit ratio alone does not establish a speedup.
+
+Requests waiting 300 ms or more increase lookahead. Four consecutive hits
+under 80 ms reduce it. Seeking resets it to one and drops irrelevant jobs.
+A failed fetch halves the target. The HTTPS pool keeps up to five idle
+connections per host and retires them after 12 seconds. For a network error,
+timeout, HTTP 408 or selected 5xx responses, the segment downloader retries
+once after 150 ms. The existing four-second player wait limit still applies.
+This retry only covers HLS segments handled by the downloader.
+
+YouTube links now request default and web_safari clients together when
+yt-dlp has no explicit extractor arguments. Existing cookies and format
+preferences are preserved. No subscription or format is guaranteed.
+Run `Compare-HLS-M1.command` with the youtube-brave profile installed to
+compare 30 seconds of direct and proxied playback on the same 1080p HLS
+video. Look for two HLS sample lines. Compare seconds played and buffered,
+and check the actual route, since a failed proxy may have fallen back.
+
 ### Script options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `http-ytproxy=no` | — | Disable the script entirely |
 | `http-ytproxy-chunk-size=<bytes>` | `10485760` | Range chunk size |
-| `http-ytproxy-hls-prefetch=<count>` | `3` | Lookahead (1–4). Set 0 for direct HLS playback |
+| `http-ytproxy-hls-prefetch=<count>` | `4` | Maximum adaptive lookahead (1–4). Set 0 for direct HLS playback |
+| `http-ytproxy-web-safari=no` | enabled | Leave YouTube extractor arguments alone |
 | `http-ytproxy-log-level=<level>` | `warn` | Proxy log level |
 | `http-ytproxy-install-dir=<path>` | — | Where the binary and CA live, if not beside `main.lua` |
 | `http-ytproxy-extra-hosts=<a,b>` | — | More hosts to proxy, e.g. your own Invidious/Piped instance; subdomains included |
@@ -199,7 +223,7 @@ history scripts such as memo replay.
 | `-c` | `cert.pem` | CA certificate |
 | `-k` | `key.pem` | CA private key, unencrypted |
 | `-r` | `10485760` | Chunk size in bytes |
-| `--hls-prefetch` | `3` | Future segments per window, capped at 4. Zero disables prefetch |
+| `--hls-prefetch` | `4` | Future segments per window, capped at 4. Zero disables prefetch |
 | `--ready-file` | — | File to write the bound port into once listening, or `error: <reason>` if startup fails |
 | `--generate-ca` | — | Write a new CA to `-c`/`-k` and exit |
 | `--upgrade-ca` | — | Before starting, replace the CA at `-c`/`-k` unless `--generate-ca` made it and its key matches |

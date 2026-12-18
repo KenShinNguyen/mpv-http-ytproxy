@@ -35,7 +35,7 @@ struct StartMitm {
     http_chunk_size: u64,
 
     /// number of YouTube VOD segments to prefetch (0 disables, maximum 4)
-    #[argh(option, default = "3")]
+    #[argh(option, default = "4")]
     hls_prefetch: usize,
 
     /// file to write the bound port into once the proxy is listening; callers
@@ -318,6 +318,7 @@ fn watch_parent(pid: u32, ready_file: Option<String>) {
         wait_for_exit(pid);
         info!(pid, "parent exited, shutting down");
         if let Some(path) = ready_file {
+            let _ = std::fs::remove_file(format!("{path}.stats"));
             let _ = std::fs::remove_file(path);
         }
         std::process::exit(0);
@@ -411,6 +412,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(path) = &args.ready_file {
+        hls.publish_stats(format!("{path}.stats"));
+    }
     let proxy = Proxy::builder()
         .with_listener(listener)
         .with_ca(ca)

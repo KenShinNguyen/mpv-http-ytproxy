@@ -9,7 +9,10 @@ use hudsucker::{
     Body,
 };
 use hyper_rustls::{ConfigBuilderExt, HttpsConnectorBuilder};
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioTimer},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -110,7 +113,13 @@ impl Playlist {
 }
 
 type Reply = Response<Body>;
-type Fetch = Arc<dyn Fn(Uri, HeaderMap) -> BoxFuture<'static, Option<Reply>> + Send + Sync>;
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Transient,
+    Bypass,
+}
+type Fetch =
+    Arc<dyn Fn(Uri, HeaderMap) -> BoxFuture<'static, Result<Reply, Failure>> + Send + Sync>;
 
 struct Job(JoinHandle<Option<Reply>>);
 impl Drop for Job {
@@ -125,6 +134,36 @@ struct Window {
     jobs: HashMap<usize, Job>,
     headers: HeaderMap,
     last: Option<Instant>,
+    previous: Option<usize>,
+    lookahead: usize,
+    fast: usize,
+    hits: u64,
+    requests: u64,
+    retries: u64,
+}
+
+impl Window {
+    // Demand wait includes the benefit of work already done, unlike raw
+    // throughput. Add parallelism when the player waits, trim on fast hits.
+    fn tune(&mut self, wait: Duration, hit: bool, ok: bool, cap: usize) {
+        self.requests += 1;
+        self.hits += u64::from(hit && ok);
+        if !ok {
+            self.lookahead = (self.lookahead / 2).max(1);
+            self.fast = 0;
+        } else if wait >= Duration::from_millis(300) {
+            self.lookahead = (self.lookahead + 1).min(cap);
+            self.fast = 0;
+        } else if hit && wait < Duration::from_millis(80) {
+            self.fast += 1;
+            if self.fast >= 4 {
+                self.lookahead = self.lookahead.saturating_sub(1).max(cap.min(2));
+                self.fast = 0;
+            }
+        } else {
+            self.fast = 0;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -147,14 +186,21 @@ impl Prefetch {
             .enable_http1()
             .build();
         let client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(4)
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(5)
             .build::<_, Empty<Bytes>>(connector);
         let fetch: Fetch = Arc::new(move |url, headers| {
             let client = client.clone();
             Box::pin(async move {
-                let mut req = Request::get(url).body(Empty::new()).ok()?;
+                let mut req = Request::get(url)
+                    .body(Empty::new())
+                    .map_err(|_| Failure::Bypass)?;
                 *req.headers_mut() = headers;
-                let res = client.request(req).await.ok()?;
+                let res = client.request(req).await.map_err(|_| Failure::Transient)?;
+                if matches!(res.status().as_u16(), 408 | 500 | 502 | 503 | 504) {
+                    return Err(Failure::Transient);
+                }
                 // Only replay complete, unencoded whole segments. Never cache
                 // errors, redirects, credentials, partial or private side effects.
                 if res.status() != 200
@@ -172,22 +218,29 @@ impl Prefetch {
                                 .contains("no-store")
                         })
                 {
-                    return None;
+                    return Err(Failure::Bypass);
                 }
                 let (parts, body) = res.into_parts();
                 let data = Limited::new(body, SEGMENT_LIMIT)
                     .collect()
                     .await
-                    .ok()?
+                    .map_err(|e| {
+                        if e.is::<http_body_util::LengthLimitError>() {
+                            Failure::Bypass
+                        } else {
+                            Failure::Transient
+                        }
+                    })?
                     .to_bytes();
                 if data.is_empty() {
-                    return None;
+                    return Err(Failure::Bypass);
                 }
                 let mut out = Response::builder().header(header::CONTENT_LENGTH, data.len());
                 if let Some(mime) = parts.headers.get(header::CONTENT_TYPE) {
                     out = out.header(header::CONTENT_TYPE, mime);
                 }
-                out.body(Body::from(Full::new(data))).ok()
+                out.body(Body::from(Full::new(data)))
+                    .map_err(|_| Failure::Bypass)
             })
         });
         let depth = depth.min(4);
@@ -197,6 +250,33 @@ impl Prefetch {
             window: Default::default(),
             permits: Arc::new(Semaphore::new(depth + 1)),
         })
+    }
+
+    // Only numeric counters leave the process. No media URLs or headers.
+    pub fn publish_stats(&self, path: String) {
+        let window = self.window.clone();
+        let permits = self.permits.clone();
+        let depth = self.depth;
+        tokio::spawn(async move {
+            let mut last = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let line = {
+                    let w = window.lock().unwrap();
+                    if w.requests == 0 {
+                        continue;
+                    }
+                    let busy = depth + 1 - permits.available_permits();
+                    format!(
+                        "{} {} {} {} {}",
+                        w.hits, w.requests, busy, w.lookahead, w.retries
+                    )
+                };
+                if line != last && crate::write_ready_file(&path, &line).is_ok() {
+                    last = line;
+                }
+            }
+        });
     }
 
     // Tee the response instead of delaying startup or consuming an oversized
@@ -214,6 +294,7 @@ impl Prefetch {
             .get(header::CONTENT_LENGTH)
             .and_then(|h| h.to_str().ok()?.parse::<usize>().ok());
         let window = self.window.clone();
+        let initial = self.depth.min(3);
         let mut buf = Some(Vec::new());
         res.map(move |body| {
             let chunks = body
@@ -239,6 +320,7 @@ impl Prefetch {
                             tracing::info!(segments = playlist.urls.len(), "HLS VOD playlist");
                             *window.lock().unwrap() = Window {
                                 playlist,
+                                lookahead: initial,
                                 ..Default::default()
                             };
                         }
@@ -252,12 +334,25 @@ impl Prefetch {
     fn spawn(&self, url: Uri, headers: HeaderMap) -> Job {
         let fetch = self.fetch.clone();
         let permits = self.permits.clone();
+        let window = Arc::downgrade(&self.window);
         Job(tokio::spawn(async move {
             let _permit = permits.acquire().await.ok()?;
-            timeout(Duration::from_secs(6), fetch(url, headers))
+            match timeout(
+                Duration::from_millis(2500),
+                fetch(url.clone(), headers.clone()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => return Some(reply),
+                Ok(Err(Failure::Bypass)) => return None,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            window.upgrade()?.lock().unwrap().retries += 1;
+            timeout(Duration::from_secs(3), fetch(url, headers))
                 .await
+                .ok()?
                 .ok()
-                .flatten()
         }))
     }
 
@@ -266,7 +361,8 @@ impl Prefetch {
     }
 
     pub async fn segment(&self, req: &Request<Body>) -> Option<Reply> {
-        let (mut job, hit) = {
+        let start = Instant::now();
+        let (mut job, hit, index) = {
             let mut w = self.window.lock().unwrap();
             let &i = w.playlist.index.get(&canonical(req.uri())?)?;
             let h = req.headers();
@@ -297,12 +393,18 @@ impl Prefetch {
                 w.jobs.clear();
                 w.headers = headers.clone();
             }
+            if w.previous.is_some_and(|prev| prev + 1 != i) {
+                // Seek: keep overlapping work, stop speculating far ahead.
+                w.lookahead = 1;
+                w.fast = 0;
+            }
+            w.previous = Some(i);
             w.last = Some(Instant::now());
             let ready = w.jobs.remove(&i);
             let hit = ready.is_some();
             let job =
                 ready.unwrap_or_else(|| self.spawn(w.playlist.urls[i].clone(), headers.clone()));
-            let end = (i + 1 + self.depth).min(w.playlist.urls.len());
+            let end = (i + 1 + w.lookahead).min(w.playlist.urls.len());
             w.jobs.retain(|&n, _| n > i && n < end);
             for n in i + 1..end {
                 let url = w.playlist.urls[n].clone();
@@ -310,16 +412,27 @@ impl Prefetch {
                     .entry(n)
                     .or_insert_with(|| self.spawn(url, headers.clone()));
             }
-            (job, hit)
+            (job, hit, i)
         };
         // If the speculative request failed or stalled, retry once through
         // hudsucker with mpv's original headers, including its exact Range.
         let reply = timeout(Duration::from_secs(4), &mut job.0)
             .await
-            .ok()?
-            .ok()??;
-        tracing::info!(hit, "HLS segment");
-        Some(reply)
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let mut w = self.window.lock().unwrap();
+        if w.previous == Some(index) && w.playlist.urls.get(index) == canonical(req.uri()).as_ref()
+        {
+            w.tune(start.elapsed(), hit, reply.is_some(), self.depth);
+        }
+        tracing::info!(
+            hit,
+            depth = w.lookahead,
+            success = reply.is_some(),
+            "HLS segment"
+        );
+        reply
     }
 }
 
@@ -407,7 +520,7 @@ mod tests {
                 if n < 4 {
                     gate.wait().await;
                 }
-                Some(Response::new(Body::from(uri.to_string())))
+                Ok(Response::new(Body::from(uri.to_string())))
             })
         });
         for i in [0, 1, 7] {
@@ -424,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn failed_segment_retries_original_request_and_dash_still_widens() {
         let mut proxy = setup(3).await;
-        proxy.hls.fetch = Arc::new(|_, _| Box::pin(async { None }));
+        proxy.hls.fetch = Arc::new(|_, _| Box::pin(async { Err(Failure::Bypass) }));
         let RequestOrResponse::Request(req) = proxy.route(request(0)).await else {
             panic!()
         };
@@ -459,5 +572,49 @@ mod tests {
         assert!(proxy.hls.window.lock().unwrap().jobs.is_empty());
         let disabled = setup(0).await;
         assert!(!disabled.hls.known(request(0).uri()));
+    }
+    #[test]
+    fn adaptation_has_bounds_and_hysteresis() {
+        let mut w = Window {
+            lookahead: 3,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            w.tune(Duration::from_millis(20), true, true, 4);
+        }
+        assert_eq!(w.lookahead, 2);
+        for _ in 0..5 {
+            w.tune(Duration::from_millis(500), true, true, 4);
+        }
+        assert_eq!(w.lookahead, 4);
+        w.tune(Duration::ZERO, false, false, 4);
+        assert_eq!((w.lookahead, w.hits, w.requests), (2, 9, 10));
+    }
+
+    #[tokio::test]
+    async fn transient_failure_retries_and_seek_limits_work() {
+        let mut proxy = setup(4).await;
+        let first = Arc::new(AtomicUsize::new(0));
+        proxy.hls.fetch = Arc::new(move |uri, _| {
+            let fail = uri == url(0).as_str() && first.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if fail {
+                    Err(Failure::Transient)
+                } else {
+                    Ok(Response::new(Body::from("ok")))
+                }
+            })
+        });
+        assert!(matches!(
+            proxy.route(request(0)).await,
+            RequestOrResponse::Response(_)
+        ));
+        assert!(matches!(
+            proxy.route(request(5)).await,
+            RequestOrResponse::Response(_)
+        ));
+        let w = proxy.hls.window.lock().unwrap();
+        assert_eq!((w.retries, w.requests, w.jobs.len()), (1, 2, 1));
+        assert!(w.jobs.contains_key(&6));
     }
 }
