@@ -415,10 +415,11 @@ end
 -- A decision is scoped to a playlist entry, not a URL. Two occurrences of
 -- the same video are independent, while "playlist-play-index current" keeps
 -- the id across a reload (including Smart Streaming retries).
-local active_hls, direct_id, failed_hls
+local active_hls, direct_id, failed_hls, active_dash, dash_direct_id
 local stats_file = ready_file .. ".stats"
 mp.add_key_binding("F8", "proxy-stats", function()
     local state = file_uses_proxy and "Proxy" or "Direct"
+    if active_dash then state = "DASH · Proxy" end
     if active_hls then
         state = "HLS · Proxy"
         local f = io.open(stats_file, "r")
@@ -452,15 +453,38 @@ local function fallback(entry)
     mp.commandv("playlist-play-index", "current")
 end
 
-local function route_hls()
+local function restore_direct()
+    for name, value in pairs(saved_options) do
+        mp.set_property("file-local-options/" .. name, value)
+    end
+    file_uses_proxy = false
+end
+
+local function route_stream()
+    active_dash = nil
     active_hls, failed_hls = nil, nil
     local id = current_id()
+    if id ~= dash_direct_id then dash_direct_id = nil end
     if id ~= direct_id then direct_id = nil end
     if not file_uses_proxy or not saved_options then return end
 
     local stream = mp.get_property("stream-open-filename") or ""
     local manifest = stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true)
-    if not manifest and not stream:find("%.m3u8") then return end
+    if not manifest and not stream:find("%.m3u8") then
+        if id and mp.get_property("platform") == "darwin"
+            and stream:find("https://[%w.-]+%.googlevideo%.com/videoplayback%?")
+            and not stream:find("yt_live_broadcast", 1, true)
+            and not stream:find("[?&]sq=") then
+            if id == dash_direct_id then
+                restore_direct()
+                msg.info("DASH: direct playback after stall")
+                mp.osd_message("DASH · Phát trực tiếp sau khi kẹt bộ đệm", 4)
+            else
+                active_dash = {id = id, path = mp.get_property("path")}
+            end
+        end
+        return
+    end
     local live = stream:find("yt_live_broadcast", 1, true) or stream:find("/live/1/", 1, true)
     local vod = stream:find("/itag/616/", 1, true) or stream:find("itag=616%f[%D]")
     local output = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
@@ -486,17 +510,14 @@ local function route_hls()
         end
         return
     end
-    for name, value in pairs(saved_options) do
-        mp.set_property("file-local-options/" .. name, value)
-    end
-    file_uses_proxy = false
+    restore_direct()
     msg.info("HLS stream: playing without http-ytproxy")
 end
 
 -- Fall back before the normal 10s reload timer. A seek or intentional pause
 -- must not make the player jump back to the last sampled position.
 mp.add_periodic_timer(1, function()
-    local entry = active_hls
+    local entry = active_hls or active_dash
     if not entry or not entry.id or entry.id ~= current_id() then return end
     local pos = mp.get_property_number("time-pos")
     if pos and (mp.get_property_number("duration") or 0) > 0 then entry.pos = pos end
@@ -505,14 +526,33 @@ mp.add_periodic_timer(1, function()
         entry.stalled = nil
         return
     end
+    if entry == active_dash then
+        -- Ignore isolated reconnects, live streams and buffers still filling.
+        local cache = mp.get_property_number("demuxer-cache-duration")
+        if not pos or not entry.pos or not cache or cache > (entry.cache or -1)
+            or pos ~= entry.last_pos then
+            entry.stalled = nil
+        end
+        entry.cache, entry.last_pos = cache, pos
+        if not pos or not entry.pos or not cache then return end
+        entry.stalled = entry.stalled or mp.get_time()
+        if mp.get_time() - entry.stalled >= 6 then
+            dash_direct_id, active_dash = entry.id, nil
+            resume = {path = entry.path, pos = pos}
+            msg.warn("DASH: cache stalled for 6s, retrying directly")
+            mp.commandv("playlist-play-index", "current")
+        end
+        return
+    end
     entry.stalled = entry.stalled or mp.get_time()
     if mp.get_time() - entry.stalled >= 6 then fallback(entry) end
 end)
 
 mp.add_hook("on_load", 9, init)
-mp.add_hook("on_load", 11, route_hls)
+mp.add_hook("on_load", 11, route_stream)
 
 mp.register_event("end-file", function(event)
+    active_dash = nil
     failed_hls = event and event.reason == "error" and active_hls or nil
     active_hls = nil
     file_uses_proxy = false

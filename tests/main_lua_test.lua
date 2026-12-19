@@ -320,6 +320,30 @@ check("macOS live still direct", props["http-proxy"] == "")
 fire(page, HLS_EDL)
 events["end-file"]({reason="eof"}); after_end()
 check("normal EOF ignored", #commands == 2)
+local dash_edl = "edl://!no_clip;%60%https://rr1.googlevideo.com/videoplayback?itag=248"
+props["playlist/0/id"]=13
+fire(page,dash_edl)
+props["duration"],props["time-pos"],props["demuxer-cache-duration"]=200,64,0
+show_stats()
+check("DASH status visible", osd:find("DASH",1,true))
+tick(); clock=30; tick()
+check("healthy DASH stays proxied",#commands==2)
+props["paused-for-cache"]=true
+tick(); clock=37; props["demuxer-cache-duration"]=1; tick()
+check("growing cache prevents reload",#commands==2)
+props.seeking=true
+clock=44; tick()
+check("seek prevents reload",#commands==2)
+props.seeking=false
+tick(); clock=50; tick()
+check("DASH stall retries current once",#commands==3 and commands[3]=="playlist-play-index current")
+fire(page,dash_edl)
+check("DASH direct resumes and restores TLS",props.start=="64" and props["http-proxy"]=="" and props["tls-ca-file"]~=INSTALL.."/cert.pem")
+tick(); clock=58; tick()
+check("direct DASH cannot loop",#commands==3)
+props["playlist/0/id"]=14
+fire(page,dash_edl)
+check("new entry restores DASH proxy",props["http-proxy"]~="")
 script_opts_native = {["http-ytproxy-hls-prefetch"]="0"}
 load_script()
 props.platform="darwin"

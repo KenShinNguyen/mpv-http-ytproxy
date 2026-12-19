@@ -310,3 +310,5 @@ by ftk. TLS interception is handled by [hudsucker](https://github.com/omjadas/hu
 ### DASH recovery
 
 For eligible Googlevideo GET requests, the proxy streams the initial 206 response immediately. On early EOF it requests only the missing bytes, up to three attempts per interrupted range with 150/300/600 ms backoff. Each continuation must match the byte interval, total length and original ETag when present. HTTP 429, redirects, mismatched responses and other permanent failures stop recovery. FFmpeg may still reconnect independently. Cookie and authorization headers disable proxy-level replay. HLS prefetch is unchanged.
+
+On macOS, a Googlevideo DASH entry with a known duration can switch to direct playback once if mpv stays paused for cache for six seconds with no playback progress or buffer growth. This reopens the current playlist entry at the sampled position. Manual pause and seeking suspend detection. F8 displays DASH · Proxy or Direct. A new playlist entry can use the proxy again.
