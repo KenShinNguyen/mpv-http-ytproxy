@@ -126,6 +126,15 @@ The script stays out of the way if you already configured your own proxy —
 either through mpv's `http-proxy` or through a `proxy=` entry in
 `ytdl-raw-options`.
 
+### macOS M1
+
+Ghi chú cho người dùng Apple Silicon cài mpv qua Homebrew
+
+1. Nếu đã có ytproxy, thoát mpv bằng Cmd+Q. Từ thư mục mã nguồn đã giải nén bên ngoài thư mục cấu hình, chạy `./Update-ytproxy-M1.command` trong Terminal ARM64. Script dùng Cargo, sao lưu chương trình và Lua rồi giữ nguyên chứng chỉ, khóa riêng và cấu hình. Khi cài lần đầu, xem mục Linux and macOS.
+2. Đăng nhập YouTube trong Brave và dùng [cấu hình mpv có profile youtube-brave](https://github.com/KenShinNguyen/mpv-config/tree/feat/smart-streaming-auto-quality). Kiểm tra bằng `mpv --profile=youtube-brave "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Với cấu hình tự động trên macOS, có thể bỏ `--profile=youtube-brave`.
+3. Chạy `./Compare-HLS-M1.command`. Để phát liên tục hai lượt 30 giây, không tua. So sánh hai dòng `HLS sample`. Giá trị `buffered` là số giây video đã đệm, không đo trực tiếp Mbps. Dùng F8 hoặc Fn+F8 khi phát để xem thống kê.
+4. Nếu báo `Requested format is not available`, kiểm tra bằng `yt-dlp --cookies-from-browser brave -F "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Bài đo cần HLS 1080p tiếng Anh. Mã 616 tùy video và tài khoản. Nếu lỗi kết nối lặp lại khi đang xem, thử thêm `--script-opts-append=http-ytproxy-hls-prefetch=0` để đối chiếu.
+
 ### YouTube HLS and Premium 1080p
 
 For an existing Apple Silicon installation, quit mpv, extract this source
