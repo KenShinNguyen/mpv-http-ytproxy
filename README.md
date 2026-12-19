@@ -306,3 +306,7 @@ certificate the client accepts, not merely that the code compiles.
 
 Originally imported from [this gist](https://gist.github.com/ftk/253347b2c9a53bbd6087f086970106b6)
 by ftk. TLS interception is handled by [hudsucker](https://github.com/omjadas/hudsucker).
+
+### DASH recovery
+
+For eligible Googlevideo GET requests, the proxy streams the initial 206 response immediately. On early EOF it requests only the missing bytes, up to three attempts per interrupted range with 150/300/600 ms backoff. Each continuation must match the byte interval, total length and original ETag when present. HTTP 429, redirects, mismatched responses and other permanent failures stop recovery. FFmpeg may still reconnect independently. Cookie and authorization headers disable proxy-level replay. HLS prefetch is unchanged.

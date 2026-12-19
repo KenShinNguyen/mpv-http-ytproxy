@@ -1,3 +1,4 @@
+mod dash;
 mod hls;
 
 use argh::FromArgs;
@@ -96,6 +97,8 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
 
 #[derive(Clone)]
 struct RangeWidener {
+    dash: Option<dash::Transfer>,
+    client: hls::HttpsClient,
     hls: hls::Prefetch,
     manifest: bool,
     http_chunk_size: u64,
@@ -104,6 +107,7 @@ struct RangeWidener {
 impl RangeWidener {
     async fn route(&mut self, mut req: Request<Body>) -> RequestOrResponse {
         debug!(method = %req.method(), "request");
+        self.dash = None;
         self.manifest = hls::manifest(req.uri()) && req.method() == "GET";
         if self.manifest {
             // The client can decode an identity playlist. Avoid gzipped URLs.
@@ -123,6 +127,7 @@ impl RangeWidener {
         {
             debug!(range = ?newrange, "widened range");
             req.headers_mut().insert("Range", newrange);
+            self.dash = dash::Transfer::capture(&req);
         }
         req.into()
     }
@@ -136,6 +141,12 @@ impl HttpHandler for RangeWidener {
     async fn handle_response(&mut self, _: &HttpContext, res: Response<Body>) -> Response<Body> {
         if self.manifest {
             self.hls.observe(res)
+        } else if let Some(dash) = self.dash.take() {
+            let client = self.client.clone();
+            dash.repair(res, move |req| {
+                let client = client.clone();
+                async move { client.request(req).await.ok().map(|r| r.map(Body::from)) }
+            })
         } else {
             res
         }
@@ -421,6 +432,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_rustls_connector(aws_lc_rs::default_provider())
         .with_http_handler(RangeWidener {
             http_chunk_size: args.http_chunk_size,
+            dash: None,
+            client: hls::https_client()?,
             hls,
             manifest: false,
         })

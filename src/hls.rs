@@ -174,22 +174,30 @@ pub struct Prefetch {
     fetch: Fetch,
 }
 
+pub type HttpsClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Empty<Bytes>,
+>;
+pub fn https_client() -> Result<HttpsClient, hudsucker::rustls::Error> {
+    let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_webpki_roots()
+        .with_no_client_auth();
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_only()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(5)
+        .build::<_, Empty<Bytes>>(connector))
+}
+
 impl Prefetch {
     pub fn new(depth: usize) -> Result<Self, hudsucker::rustls::Error> {
-        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_webpki_roots()
-            .with_no_client_auth();
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_only()
-            .enable_http1()
-            .build();
-        let client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(12))
-            .pool_max_idle_per_host(5)
-            .build::<_, Empty<Bytes>>(connector);
+        let client = https_client()?;
         let fetch: Fetch = Arc::new(move |url, headers| {
             let client = client.clone();
             Box::pin(async move {
@@ -486,6 +494,8 @@ mod tests {
         let res = hls.observe(Response::new(Body::from(vod())));
         assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), vod());
         RangeWidener {
+            dash: None,
+            client: https_client().unwrap(),
             hls,
             manifest: false,
             http_chunk_size: 1024,
