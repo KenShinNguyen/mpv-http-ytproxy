@@ -86,7 +86,7 @@ $binary = $null
 if (-not $Prebuilt) {
     if (Get-Command cargo -ErrorAction SilentlyContinue) {
         Write-Host 'Building...'
-        cargo build --release
+        cargo build --release --locked
         if ($LASTEXITCODE -eq 0) {
             $binary = 'target\release\http-ytproxy.exe'
         } else {

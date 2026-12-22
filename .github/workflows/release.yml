@@ -1,6 +1,6 @@
-# Publishes the Windows proxy binary on every push to main, so install.ps1 can
-# install without Rust and the Visual Studio C++ Build Tools (several GB just
-# for link.exe). The release is a rolling one: tag "latest", whose assets are
+# Publishes the Windows and Apple Silicon proxy binaries on every push to main,
+# so install.ps1 and Update-ytproxy-M1.command can install without Rust (and, on
+# Windows, without several GB of Visual Studio C++ Build Tools). The release is a rolling one: tag "latest", whose assets are
 # replaced each time.
 name: Release
 
@@ -17,8 +17,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            built: http-ytproxy.exe
+            asset: http-ytproxy-windows-x86_64.exe
+          - name: macos
+            os: macos-14
+            built: http-ytproxy
+            asset: http-ytproxy-macos-arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +38,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-windows
+          key: release-${{ matrix.name }}
 
       - name: Build
         run: cargo build --release --locked
@@ -36,19 +48,43 @@ jobs:
         run: |
           set -eux
           mkdir dist
-          cp target/release/http-ytproxy.exe dist/http-ytproxy-windows-x86_64.exe
+          cp "target/release/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+
+  # One job publishes both platforms, so the release never mixes two commits.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -eux
+          # The macOS updater takes main.lua from here too, so the script and
+          # the binary always match; one checksum file covers both.
+          cp main.lua dist/
           cd dist
           sha256sum http-ytproxy-windows-x86_64.exe > http-ytproxy-windows-x86_64.exe.sha256
+          sha256sum http-ytproxy-macos-arm64 main.lua > http-ytproxy-macos-arm64.sha256
           echo "$GITHUB_SHA" > commit.txt
-          cat http-ytproxy-windows-x86_64.exe.sha256 commit.txt
+          cat ./*.sha256 commit.txt
 
       - name: Publish
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          notes="Built by CI from $GITHUB_SHA. install.ps1 downloads this when Rust or the Build Tools are missing, or with -Prebuilt."
+          notes="Built by CI from $GITHUB_SHA. install.ps1 (Windows) and Update-ytproxy-M1.command (Apple Silicon) download this when Rust is missing, or with -Prebuilt / --prebuilt."
           if gh release view latest >/dev/null 2>&1; then
             # Move the tag to this commit so the release says what it contains.
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
@@ -60,9 +96,14 @@ jobs:
           fi
           gh release upload latest dist/* --clobber
 
-      # Installs from the release just published, the way a user without Rust
-      # would, and checks the proxy runs. Catches a broken download path or
-      # checksum before anyone else does.
+  # Install from the release just published, the way a user without Rust would,
+  # and check the proxy runs. Catches a broken download path or checksum before
+  # anyone else does.
+  install-windows:
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Install from the release
         shell: pwsh
         run: |
@@ -71,3 +112,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
           & (Join-Path $dir 'http-ytproxy.exe') --help
           if (-not (Test-Path (Join-Path $dir 'cert.pem'))) { throw 'no CA generated' }
+
+  install-macos:
+    needs: publish
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update an installation from the release
+        run: |
+          set -eux
+          export MPV_HOME="$RUNNER_TEMP/mpv"
+          dir="$MPV_HOME/scripts/http-ytproxy"
+          mkdir -p "$dir"
+          # Stand-ins for an older installation, which the updater must replace.
+          printf '#!/bin/sh\n' > "$dir/http-ytproxy"
+          chmod +x "$dir/http-ytproxy"
+          touch "$dir/main.lua" "$dir/cert.pem" "$dir/key.pem"
+          echo y | ./Update-ytproxy-M1.command --prebuilt
+          "$dir/http-ytproxy" --help | grep -q -- --hls-prefetch
+          cmp main.lua "$dir/main.lua"

@@ -130,7 +130,7 @@ either through mpv's `http-proxy` or through a `proxy=` entry in
 
 Ghi chú cho người dùng Apple Silicon cài mpv qua Homebrew
 
-1. Nếu đã có ytproxy, thoát mpv bằng Cmd+Q. Từ thư mục mã nguồn đã giải nén bên ngoài thư mục cấu hình, chạy `./Update-ytproxy-M1.command` trong Terminal ARM64. Script dùng Cargo, sao lưu chương trình và Lua rồi giữ nguyên chứng chỉ, khóa riêng và cấu hình. Khi cài lần đầu, xem mục Linux and macOS.
+1. Nếu đã có ytproxy, thoát mpv bằng Cmd+Q. Từ thư mục mã nguồn đã giải nén bên ngoài thư mục cấu hình, chạy `./Update-ytproxy-M1.command` trong Terminal ARM64. Script biên dịch bằng Cargo nếu máy có Rust; nếu không, hoặc khi thêm `--prebuilt`, script tải bản dựng sẵn từ GitHub và kiểm tra SHA-256. Script sao lưu chương trình và Lua rồi giữ nguyên chứng chỉ, khóa riêng và cấu hình. Khi cài lần đầu, xem mục Linux and macOS.
 2. Đăng nhập YouTube trong Brave và dùng [cấu hình mpv có profile youtube-brave](https://github.com/KenShinNguyen/mpv-config/tree/feat/smart-streaming-auto-quality). Kiểm tra bằng `mpv --profile=youtube-brave "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Với cấu hình tự động trên macOS, có thể bỏ `--profile=youtube-brave`.
 3. Chạy `./Compare-HLS-M1.command`. Để phát liên tục hai lượt 30 giây, không tua. So sánh hai dòng `HLS sample`. Giá trị `buffered` là số giây video đã đệm, không đo trực tiếp Mbps. Dùng F8 hoặc Fn+F8 khi phát để xem thống kê.
 4. Nếu báo `Requested format is not available`, kiểm tra bằng `yt-dlp --cookies-from-browser brave -F "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Bài đo cần HLS 1080p tiếng Anh. Mã 616 tùy video và tài khoản. Nếu lỗi kết nối lặp lại khi đang xem, thử thêm `--script-opts-append=http-ytproxy-hls-prefetch=0` để đối chiếu.
@@ -139,7 +139,8 @@ Ghi chú cho người dùng Apple Silicon cài mpv qua Homebrew
 
 For an existing Apple Silicon installation, quit mpv, extract this source
 tree and run `Update-ytproxy-M1.command`. The updater builds the locked Rust
-dependencies locally and backs up the binary and Lua script before swapping
+dependencies locally or, without Rust or with `--prebuilt`, downloads the binary
+and `main.lua` CI built from the latest `main` and checks their SHA-256. It backs up the binary and Lua script before swapping
 them. It uses `MPV_HOME` when set. Keep the binary and Lua script together.
 The updater leaves the CA files alone. The existing startup check for an
 obsolete or mismatched CA still applies.
@@ -300,7 +301,8 @@ cargo clippy --all-targets -- -D warnings
 
 CI builds, tests, lints, and smoke-tests the proxy on Linux, macOS and Windows,
 and runs the Lua tests on Linux. The smoke test asserts that the proxy mints a
-certificate the client accepts, not merely that the code compiles.
+certificate the client accepts, not merely that the code compiles. A separate
+workflow runs `cargo audit` when the dependencies change and once a week.
 
 ## Credits
 
