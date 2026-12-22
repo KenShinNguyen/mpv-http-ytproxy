@@ -21,6 +21,7 @@ jobs:
     name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: windows
@@ -28,7 +29,7 @@ jobs:
             built: http-ytproxy.exe
             asset: http-ytproxy-windows-x86_64.exe
           - name: macos
-            os: macos-14
+            os: macos-latest
             built: http-ytproxy
             asset: http-ytproxy-macos-arm64
     steps:
@@ -55,10 +56,15 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/
 
-  # One job publishes both platforms, so the release never mixes two commits.
+  # Windows is required. macOS runners are sometimes unavailable, and that must
+  # not hold back the Windows binary: the previous macOS files then stay in the
+  # release, still matching each other and their checksum.
   publish:
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.package.outputs.macos }}
     steps:
       - uses: actions/checkout@v4
 
@@ -68,14 +74,20 @@ jobs:
           merge-multiple: true
 
       - name: Checksums
+        id: package
         run: |
           set -eux
-          # The macOS updater takes main.lua from here too, so the script and
-          # the binary always match; one checksum file covers both.
-          cp main.lua dist/
           cd dist
           sha256sum http-ytproxy-windows-x86_64.exe > http-ytproxy-windows-x86_64.exe.sha256
-          sha256sum http-ytproxy-macos-arm64 main.lua > http-ytproxy-macos-arm64.sha256
+          if [ -f http-ytproxy-macos-arm64 ]; then
+            # The macOS updater takes main.lua from here too, so the script and
+            # the binary always match; one checksum file covers both.
+            cp ../main.lua .
+            sha256sum http-ytproxy-macos-arm64 main.lua > http-ytproxy-macos-arm64.sha256
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No macOS build; keeping the macOS files already in the release."
+          fi
           echo "$GITHUB_SHA" > commit.txt
           cat ./*.sha256 commit.txt
 
@@ -101,6 +113,7 @@ jobs:
   # anyone else does.
   install-windows:
     needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,7 +128,8 @@ jobs:
 
   install-macos:
     needs: publish
-    runs-on: macos-14
+    if: ${{ !cancelled() && needs.publish.outputs.macos == 'true' && needs.publish.result == 'success' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Update an installation from the release
