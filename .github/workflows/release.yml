@@ -7,13 +7,16 @@ name: Release
 on:
   push:
     branches: [main]
+  # Changes to this file are built, but not published, before they are merged.
+  pull_request:
+    paths: [.github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,30 +29,47 @@ jobs:
         include:
           - name: windows
             os: windows-latest
+            target: x86_64-pc-windows-msvc
             built: http-ytproxy.exe
             asset: http-ytproxy-windows-x86_64.exe
+          # Cross-compiled: GitHub's Apple Silicon runners are often out of
+          # capacity, while the Intel ones have a queue of their own.
           - name: macos
-            os: macos-latest
+            os: macos-15-intel
+            target: aarch64-apple-darwin
             built: http-ytproxy
             asset: http-ytproxy-macos-arm64
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.name }}
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
         run: |
           set -eux
           mkdir dist
-          cp "target/release/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.built }}" "dist/${{ matrix.asset }}"
+
+      # The Intel runner cannot run the result, so check what it can: the
+      # architecture, and the signature Apple Silicon requires to run anything.
+      - name: Check the macOS binary
+        if: matrix.name == 'macos'
+        run: |
+          set -eux
+          bin="dist/${{ matrix.asset }}"
+          [ "$(lipo -archs "$bin")" = arm64 ]
+          codesign --force --sign - "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -61,7 +81,7 @@ jobs:
   # release, still matching each other and their checksum.
   publish:
     needs: build
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     outputs:
       macos: ${{ steps.package.outputs.macos }}
