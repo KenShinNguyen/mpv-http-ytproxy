@@ -1,0 +1,31 @@
+# Checks Cargo.lock against the RustSec advisory database. Weekly as well, since
+# an advisory can appear without anything changing here.
+name: Audit
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, .github/workflows/audit.yml]
+  pull_request:
+    paths: [Cargo.lock, Cargo.toml, .github/workflows/audit.yml]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}
+      - name: Install cargo-audit
+        run: command -v cargo-audit || cargo install cargo-audit --locked
+      - run: cargo audit

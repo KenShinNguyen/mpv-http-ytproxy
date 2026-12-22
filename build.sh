@@ -27,7 +27,7 @@ fi
 
 # rustls all the way down, so this needs nothing installed beyond the toolchain
 # on any platform
-cargo build --release
+cargo build --release --locked
 
 # mpv only exposes the script's directory when it loads the script as a
 # directory, so the binary and CA can sit beside main.lua. A stale single-file
