@@ -5,6 +5,7 @@ local utils = require 'mp.utils'
 -- --script-opts=http-ytproxy-log-level=debug
 local opts = {
     ["chunk-size"] = 10485760,
+    ["adaptive-chunks"] = false,
     ["hls-prefetch"] = 4,
     ["web-safari"] = true,
     ["log-level"] = "warn",
@@ -222,6 +223,8 @@ local function launch(port)
         "--upgrade-ca",
     }
 
+    if opts["adaptive-chunks"] then args[#args + 1] = "--adaptive-chunks" end
+
     generation = generation + 1
     local gen = generation
     mp.command_native_async({
@@ -419,7 +422,9 @@ local active_hls, direct_id, failed_hls, active_dash, dash_direct_id
 local stats_file = ready_file .. ".stats"
 mp.add_key_binding("F8", "proxy-stats", function()
     local state = file_uses_proxy and "Proxy" or "Direct"
-    if active_dash then state = "DASH · Proxy" end
+    if active_dash then
+        state = opts["adaptive-chunks"] and "DASH · Proxy · Adaptive" or "DASH · Proxy"
+    end
     if active_hls then
         state = "HLS · Proxy"
         local f = io.open(stats_file, "r")
@@ -464,14 +469,17 @@ local function route_stream()
     active_dash = nil
     active_hls, failed_hls = nil, nil
     local id = current_id()
-    if id ~= dash_direct_id then dash_direct_id = nil end
+    if dash_direct_id and id ~= dash_direct_id then
+        dash_direct_id = nil
+        mp.set_property("user-data/http-ytproxy/prefer-hls", "")
+    end
     if id ~= direct_id then direct_id = nil end
     if not file_uses_proxy or not saved_options then return end
 
     local stream = mp.get_property("stream-open-filename") or ""
     local manifest = stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true)
     if not manifest and not stream:find("%.m3u8") then
-        if id and mp.get_property("platform") == "darwin"
+        if id and (mp.get_property("platform") == "darwin" or opts["adaptive-chunks"])
             and stream:find("https://[%w.-]+%.googlevideo%.com/videoplayback%?")
             and not stream:find("yt_live_broadcast", 1, true)
             and not stream:find("[?&]sq=") then
@@ -539,7 +547,11 @@ mp.add_periodic_timer(1, function()
         if mp.get_time() - entry.stalled >= 6 then
             dash_direct_id, active_dash = entry.id, nil
             resume = {path = entry.path, pos = pos}
-            msg.warn("DASH: cache stalled for 6s, retrying directly")
+            -- The format selector runs at priority 8 on reload. Only send
+            -- the entry id, never the URL or any extractor data. If HLS is
+            -- unavailable or the selector is manual, DASH still goes direct.
+            mp.set_property("user-data/http-ytproxy/prefer-hls", tostring(entry.id))
+            msg.warn("DASH: cache stalled for 6s, retrying with fallback")
             mp.commandv("playlist-play-index", "current")
         end
         return
@@ -549,7 +561,16 @@ mp.add_periodic_timer(1, function()
 end)
 
 mp.add_hook("on_load", 9, init)
-mp.add_hook("on_load", 11, route_stream)
+mp.add_hook("on_load", 11, function()
+    route_stream()
+    local route = "direct"
+    if file_uses_proxy then
+        if active_hls then route = "prefetch"
+        elseif opts["adaptive-chunks"] then route = "adaptive"
+        else route = "fixed" end
+    end
+    mp.set_property("user-data/http-ytproxy/route", route)
+end)
 
 mp.register_event("end-file", function(event)
     active_dash = nil

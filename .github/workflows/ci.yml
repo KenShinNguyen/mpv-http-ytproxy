@@ -1,9 +1,11 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,6 +14,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +27,7 @@ jobs:
             os: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -51,8 +54,9 @@ jobs:
         if: matrix.name == 'linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lua5.2
+          sudo apt-get install -y -qq lua5.2 mpv
           ./tests/run-lua-tests.sh
+          python3 benchmark.py --self-test --seconds 2
 
       # Proves the binary starts, mints a certificate from the CA, and serves
       # the port on this platform -- none of which a compile check covers.
@@ -134,6 +138,10 @@ jobs:
           fi
           [ ! -e watch.txt ]
 
+      - name: Check Unix installation and migration
+        if: matrix.name != 'windows'
+        run: sh tests/install.sh
+
       # install.ps1 end to end, building path: cargo is on the runner, so this
       # builds, installs into a throwaway directory and generates the CA. The
       # download path is checked by the release workflow, after publishing.
@@ -142,6 +150,14 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'mpv\scripts\http-ytproxy'
+          $legacy = Join-Path (Split-Path $dir) 'ytproxy'
+          New-Item -ItemType Directory -Path $legacy -Force | Out-Null
+          Set-Content (Join-Path $legacy 'main.lua') '-- legacy'
+          $log = powershell -ExecutionPolicy Bypass -File install.ps1 -ScriptDir $dir 2>&1
+          if ($LASTEXITCODE -eq 0 -or "$log" -notmatch 'LegacyProxy' -or (Test-Path $dir)) {
+            throw "Installer failed to guard against the legacy script. $log"
+          }
+          Move-Item $legacy (Join-Path $env:RUNNER_TEMP 'legacy-backup')
           powershell -ExecutionPolicy Bypass -File install.ps1 -ScriptDir $dir
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
           foreach ($f in 'http-ytproxy.exe', 'main.lua', 'cert.pem', 'key.pem') {

@@ -157,6 +157,8 @@ check("http-proxy set to a real port", port1 ~= nil, props["http-proxy"])
 check("tls-ca-file points at cert.pem", props["tls-ca-file"] == INSTALL .. "/cert.pem", tostring(props["tls-ca-file"]))
 check("tls-verify is yes, not no", props["tls-verify"] == "yes", tostring(props["tls-verify"]))
 check("proxy launched with -p 0", spawned[1] and spawned[1]:find("%-p' '0'") ~= nil, spawned[1])
+check("fixed route reported", props["user-data/http-ytproxy/route"] == "fixed")
+check("fixed chunks by default", not spawned[1]:find("--adaptive-chunks", 1, true))
 check("default chunk size passed", spawned[1] and spawned[1]:find("10485760") ~= nil)
 check("registered as an on_load hook ahead of ytdl_hook", hook and hook.name == "on_load" and hook.priority < 10)
 check("http-proxy is file-local", file_local["http-proxy"] == true)
@@ -213,9 +215,11 @@ check("http-proxy not set", props["http-proxy"] == nil)
 
 -- 7. Configurable chunk size
 print("\n7. chunk-size from script-opts (item 1)")
-script_opts_native = {["http-ytproxy-chunk-size"] = "33554432"}
+script_opts_native = {["http-ytproxy-chunk-size"] = "33554432", ["http-ytproxy-adaptive-chunks"] = "yes"}
 load_script()
 fire("https://youtu.be/x")
+check("adaptive route reported", props["user-data/http-ytproxy/route"] == "adaptive")
+check("adaptive option reaches Rust", spawned[1]:find("--adaptive-chunks", 1, true) ~= nil)
 check("custom chunk size passed to binary", spawned[1] and spawned[1]:find("33554432") ~= nil, spawned[1])
 
 -- 8. Restart after the proxy dies
@@ -240,6 +244,19 @@ print("\n8b. Proxy does not leak into the next, non-YouTube file")
 fire("https://example.com/video.mp4")
 check("http-proxy reset after the YouTube file", props["http-proxy"] == nil, tostring(props["http-proxy"]))
 check("tls-ca-file reset too", props["tls-ca-file"] == nil, tostring(props["tls-ca-file"]))
+
+check("tls-verify reset too", props["tls-verify"] == nil)
+
+-- protocol_hook runs first and replaces only stream-open-filename.
+print("\n8b2. Handlers Helper redirect before ytdl_hook")
+check("after protocol_hook", hook.priority > 1)
+fire("mpv://play/aHR0cHM6Ly95b3V0dS5iZS94", "https://youtu.be/x")
+check("redirect uses local proxy", props["http-proxy"] == "http://127.0.0.1:" .. tostring(second_port))
+check("redirect verifies local CA", props["tls-verify"] == "yes" and
+    props["tls-ca-file"] == INSTALL .. "/cert.pem")
+fire("mpv://play/aHR0cHM6Ly9leGFtcGxlLm9yZw", "https://example.org")
+check("other redirects restore TLS and proxy", props["http-proxy"] == nil and
+    props["tls-ca-file"] == nil and props["tls-verify"] == nil)
 
 -- 8c. ytdl:// forms used by memo and the open prompts
 print("\n8c. ytdl:// and ytsearch URLs")
@@ -298,6 +315,7 @@ props.pause = false
 tick(); clock = 17; tick()
 check("stalled HLS replays current entry", commands[1] == "playlist-play-index current")
 fire(page, HLS_EDL)
+check("fallback reported as direct", props["user-data/http-ytproxy/route"] == "direct")
 check("direct fallback resumes", props.start == "42")
 props["duration"], props["time-pos"], props["paused-for-cache"] = nil, nil, nil
 check("HLS: http-proxy back to unset", (props["http-proxy"] or "") == "", tostring(props["http-proxy"]))
@@ -336,6 +354,7 @@ clock=44; tick()
 check("seek prevents reload",#commands==2)
 props.seeking=false
 tick(); clock=50; tick()
+check("DASH signals HLS preference only for current entry",props["user-data/http-ytproxy/prefer-hls"]=="13")
 check("DASH stall retries current once",#commands==3 and commands[3]=="playlist-play-index current")
 fire(page,dash_edl)
 check("DASH direct resumes and restores TLS",props.start=="64" and props["http-proxy"]=="" and props["tls-ca-file"]~=INSTALL.."/cert.pem")
@@ -343,6 +362,7 @@ tick(); clock=58; tick()
 check("direct DASH cannot loop",#commands==3)
 props["playlist/0/id"]=14
 fire(page,dash_edl)
+check("new entry forgets HLS preference",props["user-data/http-ytproxy/prefer-hls"]=="")
 check("new entry restores DASH proxy",props["http-proxy"]~="")
 script_opts_native = {["http-ytproxy-hls-prefetch"]="0"}
 load_script()

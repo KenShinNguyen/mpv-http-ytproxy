@@ -495,10 +495,35 @@ mod tests {
         assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), vod());
         RangeWidener {
             dash: None,
+            adaptive: None,
             client: https_client().unwrap(),
             hls,
             manifest: false,
             http_chunk_size: 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_only_rewrites_eligible_dash() {
+        let mut proxy = setup(0).await;
+        proxy.http_chunk_size = 10 << 20;
+        proxy.adaptive = Some(crate::adaptive::Controller::new(10 << 20));
+        for (url, expected) in [
+            (
+                "https://rr1.googlevideo.com/videoplayback?itag=137",
+                "bytes=0-2097151",
+            ),
+            ("https://rr1.googlevideo.com/videoplayback?sq=7", "bytes=0-"),
+            ("https://example.com/videoplayback", "bytes=0-10485759"),
+        ] {
+            let req = Request::get(url)
+                .header("range", "bytes=0-")
+                .body(Body::empty())
+                .unwrap();
+            let RequestOrResponse::Request(sent) = proxy.route(req).await else {
+                panic!()
+            };
+            assert_eq!(sent.headers()["range"], expected);
         }
     }
 
