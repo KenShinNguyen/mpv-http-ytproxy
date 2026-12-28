@@ -17,6 +17,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$P
 cd "$(dirname "$0")"
 cfg=${MPV_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/mpv}
 dest=${MPV_SCRIPT_DIR:-$cfg/scripts/http-ytproxy}
+[[ ! -f "$(dirname "$dest")/ytproxy/main.lua" ]] || stop "Chuyển thư mục ytproxy cũ ra khỏi scripts trước khi cập nhật. Bản cũ tắt xác minh TLS."
 [[ "$dest" == /* && -f "$dest/main.lua" && -x "$dest/http-ytproxy" ]] || stop "Không tìm thấy bản ytproxy hiện tại trong $dest"
 [[ -f "$dest/cert.pem" && -f "$dest/key.pem" ]] || stop "Thiếu chứng chỉ hoặc khóa hiện tại."
 if pgrep -xi mpv >/dev/null; then stop "Thoát mpv bằng Command + Q trước."; fi

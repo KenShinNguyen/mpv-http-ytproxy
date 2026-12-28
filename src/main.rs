@@ -1,3 +1,4 @@
+mod adaptive;
 mod dash;
 mod hls;
 
@@ -34,6 +35,10 @@ struct StartMitm {
     /// range header chunk
     #[argh(option, short = 'r', default = "10485760")]
     http_chunk_size: u64,
+
+    /// adapt Googlevideo DASH ranges to delivery time, capped by -r and 24 MiB
+    #[argh(switch)]
+    adaptive_chunks: bool,
 
     /// number of YouTube VOD segments to prefetch (0 disables, maximum 4)
     #[argh(option, default = "4")]
@@ -98,6 +103,7 @@ fn widen_range(value: &HeaderValue, http_chunk_size: u64) -> Option<HeaderValue>
 #[derive(Clone)]
 struct RangeWidener {
     dash: Option<dash::Transfer>,
+    adaptive: Option<adaptive::Controller>,
     client: hls::HttpsClient,
     hls: hls::Prefetch,
     manifest: bool,
@@ -125,9 +131,12 @@ impl RangeWidener {
             .get("Range")
             .and_then(|val| widen_range(val, self.http_chunk_size))
         {
-            debug!(range = ?newrange, "widened range");
             req.headers_mut().insert("Range", newrange);
             self.dash = dash::Transfer::capture(&req);
+            if let (Some(transfer), Some(controller)) = (&mut self.dash, &self.adaptive) {
+                transfer.adapt(&mut req, controller);
+            }
+            debug!(range = ?req.headers()["Range"], "outgoing range");
         }
         req.into()
     }
@@ -433,6 +442,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_http_handler(RangeWidener {
             http_chunk_size: args.http_chunk_size,
             dash: None,
+            adaptive: args
+                .adaptive_chunks
+                .then(|| adaptive::Controller::new(args.http_chunk_size)),
             client: hls::https_client()?,
             hls,
             manifest: false,

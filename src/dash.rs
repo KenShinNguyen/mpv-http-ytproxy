@@ -14,6 +14,7 @@ pub struct Transfer {
     headers: HeaderMap,
     start: u64,
     end: u64,
+    sample: Option<crate::adaptive::Sample>,
 }
 
 fn bounds(res: &Response<Body>) -> Option<(u64, u64, u64)> {
@@ -78,7 +79,17 @@ impl Transfer {
             headers,
             start: start.parse().ok()?,
             end: end.parse().ok()?,
+            sample: None,
         })
+    }
+
+    pub fn adapt(&mut self, req: &mut Request<Body>, controller: &crate::adaptive::Controller) {
+        let sample = controller.begin(&self.uri, self.start);
+        self.end = self.start.saturating_add(sample.size.saturating_sub(1));
+        let range = format!("bytes={}-{}", self.start, self.end);
+        req.headers_mut()
+            .insert(header::RANGE, range.parse().unwrap());
+        self.sample = Some(sample);
     }
 
     pub fn repair<F, Fut>(self, res: Response<Body>, fetch: F) -> Response<Body>
@@ -106,6 +117,11 @@ impl Transfer {
                                 return Err(failure());
                             }
                             pos += bytes.len() as u64;
+                            if pos > end {
+                                if let Some(sample) = &transfer.sample {
+                                    sample.finish(pos - start, tries != 0);
+                                }
+                            }
                             return Ok(Some((bytes, (stream, (transfer, fetch, tag, pos, tries)))));
                         }
                         loop {
@@ -175,6 +191,27 @@ mod tests {
             .body(Body::from(data))
             .unwrap()
     }
+    #[tokio::test]
+    async fn adaptive_sample_tracks_consumed_bytes() {
+        let controller = crate::adaptive::Controller::new(10 << 20);
+        let mut req = request();
+        let mut transfer = Transfer::capture(&req).unwrap();
+        transfer.adapt(&mut req, &controller);
+        assert_eq!(req.headers()["range"], "bytes=10-2097161");
+        let res = Response::builder()
+            .status(206)
+            .header("content-range", "bytes 10-2097161/10000000")
+            .header("content-length", 2 << 20)
+            .body(Body::from(vec![0u8; 2 << 20]))
+            .unwrap();
+        let result = transfer.repair(res, |_| async { None });
+        assert_eq!(
+            result.into_body().collect().await.unwrap().to_bytes().len(),
+            2 << 20
+        );
+        assert_eq!(controller.begin(req.uri(), 2097162).size, 4 << 20);
+    }
+
     #[tokio::test]
     async fn resume_multiple_truncations_without_duplicate_bytes() {
         let transfer = Transfer::capture(&request()).unwrap();

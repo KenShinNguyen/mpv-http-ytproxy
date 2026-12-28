@@ -13,13 +13,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -39,8 +43,9 @@ jobs:
             target: aarch64-apple-darwin
             built: http-ytproxy
             asset: http-ytproxy-macos-arm64
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -80,13 +85,15 @@ jobs:
   # not hold back the Windows binary: the previous macOS files then stay in the
   # release, still matching each other and their checksum.
   publish:
-    needs: build
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    needs: [verify, build]
+    permissions:
+      contents: write
+    if: ${{ !cancelled() && needs.verify.result == 'success' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     outputs:
       macos: ${{ steps.package.outputs.macos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: actions/download-artifact@v4
         with:
@@ -136,7 +143,7 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install from the release
         shell: pwsh
         run: |
@@ -151,7 +158,7 @@ jobs:
     if: ${{ !cancelled() && needs.publish.outputs.macos == 'true' && needs.publish.result == 'success' }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Update an installation from the release
         run: |
           set -eux

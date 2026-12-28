@@ -4,7 +4,19 @@
 set -eu
 
 REPO_URL=${REPO_URL:-https://github.com/KenShinNguyen/mpv-http-ytproxy.git}
-scriptdir=${MPV_SCRIPT_DIR:-$HOME/.config/mpv/scripts/http-ytproxy}
+cfg=${MPV_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/mpv}
+scriptdir=${MPV_SCRIPT_DIR:-$cfg/scripts/http-ytproxy}
+# Resolve a relative override before changing into the checkout.
+case "$scriptdir" in
+    /*) ;;
+    *) scriptdir="$PWD/$scriptdir" ;;
+esac
+legacy=$(dirname "$scriptdir")/ytproxy
+if [ -f "$legacy/main.lua" ]; then
+    echo "Move $legacy outside mpv's scripts directory before installing. The old proxy disables TLS verification." >&2
+    exit 1
+fi
+umask 077
 
 # Run from inside a checkout, use it. Otherwise clone one, or update the one a
 # previous run left behind.

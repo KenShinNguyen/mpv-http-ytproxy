@@ -41,6 +41,12 @@ function Find-MpvScriptDir {
 }
 
 if (-not $ScriptDir) { $ScriptDir = Find-MpvScriptDir }
+$ScriptDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScriptDir)
+$scripts = Split-Path -Parent ($ScriptDir.TrimEnd('\', '/'))
+$legacy = Join-Path $scripts 'ytproxy'
+if (Test-Path -LiteralPath (Join-Path $legacy 'main.lua') -PathType Leaf) {
+    throw "LegacyProxy: Move $legacy outside mpv's scripts directory before installing. The old proxy disables TLS verification."
+}
 Write-Host "Installing to $ScriptDir"
 
 $asset = 'http-ytproxy-windows-x86_64.exe'

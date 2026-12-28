@@ -1,5 +1,7 @@
 # mpv-http-ytproxy
 
+The [Firefox + mpv 2.0 installer](https://github.com/KenShinNguyen/mpv-config/blob/master/SUITE.md) can also build and install this proxy with `--with-proxy`. This option requires Cargo.
+
 An mpv script that speeds up YouTube playback by making mpv fetch video in large
 chunks instead of many small ones.
 
@@ -13,6 +15,24 @@ opened.
 Built on [hudsucker](https://github.com/omjadas/hudsucker) with rustls and
 rcgen, so there is no OpenSSL anywhere in the dependency tree and a bare Rust
 toolchain is enough to build it on Linux, macOS and Windows alike.
+
+## Migrating from FirefoxTweaksVN
+
+Close mpv. If you have `scripts/ytproxy/main.lua`, move the entire old
+`ytproxy` directory outside mpv's `scripts` directory. Its startup hook
+disables certificate verification. The installers stop if they find this
+legacy directory beside the new one. Leave an existing `scripts/http-ytproxy`
+installation in place. For a fresh install, let the installer create its
+own CA and key. Never copy the old key or commit a local CA to Git.
+
+## Updating with mpv-config
+
+The [mpv-config updater](https://github.com/KenShinNguyen/mpv-config/tree/main/tools/update)
+can build and install the proxy with `--with-proxy`. It checks the
+`stream_open_filename` contract in [compatibility.json](compatibility.json)
+and the order of the Lua hooks. It backs up the executable and Lua script
+when replacing them, leaving the local CA and key in place. Its rollback
+history covers updates made through that tool only.
 
 ## How it works
 
@@ -35,8 +55,9 @@ toolchain is enough to build it on Linux, macOS and Windows alike.
 
 That clones the repo, installs a Rust toolchain, builds the release binary,
 copies it together with `main.lua` into `~/.config/mpv/scripts/http-ytproxy`,
-and generates the CA keypair the proxy signs with. Set `MPV_SCRIPT_DIR` to
-install somewhere else.
+and generates the CA keypair the proxy signs with. The config directory follows
+`MPV_HOME`, then `XDG_CONFIG_HOME/mpv`, then `~/.config/mpv`. Set
+`MPV_SCRIPT_DIR` to override the entire destination.
 
 Re-running it updates an existing install, even with mpv open: files are
 swapped in by rename, so the proxy an open mpv is running keeps going and the
@@ -131,8 +152,8 @@ either through mpv's `http-proxy` or through a `proxy=` entry in
 Ghi chú cho người dùng Apple Silicon cài mpv qua Homebrew
 
 1. Nếu đã có ytproxy, thoát mpv bằng Cmd+Q. Từ thư mục mã nguồn đã giải nén bên ngoài thư mục cấu hình, chạy `./Update-ytproxy-M1.command` trong Terminal ARM64. Script biên dịch bằng Cargo nếu máy có Rust; nếu không, hoặc khi thêm `--prebuilt`, script tải bản dựng sẵn từ GitHub và kiểm tra SHA-256. Script sao lưu chương trình và Lua rồi giữ nguyên chứng chỉ, khóa riêng và cấu hình. Khi cài lần đầu, xem mục Linux and macOS.
-2. Đăng nhập YouTube trong Brave và dùng [cấu hình mpv có profile youtube-brave](https://github.com/KenShinNguyen/mpv-config/tree/feat/smart-streaming-auto-quality). Kiểm tra bằng `mpv --profile=youtube-brave "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Với cấu hình tự động trên macOS, có thể bỏ `--profile=youtube-brave`.
-3. Chạy `./Compare-HLS-M1.command`. Để phát liên tục hai lượt 30 giây, không tua. So sánh hai dòng `HLS sample`. Giá trị `buffered` là số giây video đã đệm, không đo trực tiếp Mbps. Dùng F8 hoặc Fn+F8 khi phát để xem thống kê.
+2. Đăng nhập YouTube trong Brave và dùng [cấu hình mpv có profile youtube-brave](https://github.com/KenShinNguyen/mpv-config). Kiểm tra bằng `mpv --profile=youtube-brave "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Với cấu hình tự động trên macOS, có thể bỏ `--profile=youtube-brave`.
+3. Chạy `./Compare-HLS-M1.command` hoặc truyền một URL YouTube làm đối số đầu tiên. Cần Python 3.9+. Để phát liên tục năm lượt 30 giây, không tua. Chỉ so sánh dòng JSON có `status=ok`, cùng codec và tốc độ khung hình. Dùng F8 hoặc Fn+F8 để xem thống kê.
 4. Nếu báo `Requested format is not available`, kiểm tra bằng `yt-dlp --cookies-from-browser brave -F "https://www.youtube.com/watch?v=Pmd6knanPKw"`. Bài đo cần HLS 1080p tiếng Anh. Mã 616 tùy video và tài khoản. Nếu lỗi kết nối lặp lại khi đang xem, thử thêm `--script-opts-append=http-ytproxy-hls-prefetch=0` để đối chiếu.
 
 ### YouTube HLS and Premium 1080p
@@ -195,17 +216,55 @@ This retry only covers HLS segments handled by the downloader.
 YouTube links now request default and web_safari clients together when
 yt-dlp has no explicit extractor arguments. Existing cookies and format
 preferences are preserved. No subscription or format is guaranteed.
-Run `Compare-HLS-M1.command` with the youtube-brave profile installed to
-compare 30 seconds of direct and proxied playback on the same 1080p HLS
-video. Look for two HLS sample lines. Compare seconds played and buffered,
-and check the actual route, since a failed proxy may have fallen back.
+
+### DASH and HLS benchmark
+
+Use a long YouTube VOD with English 1080p audio/video options in both transports.
+Run from the repository root with mpv, yt-dlp and Python 3.9+ available.
+The M1 launcher uses the youtube-brave profile. The Python runner uses the
+normal mpv configuration unless a profile is supplied.
+
+```sh
+python3 benchmark.py --self-test --seconds 2
+python3 benchmark.py "https://youtu.be/VIDEO_ID" --seek-at 12 --output results.jsonl
+python3 benchmark.py "https://youtu.be/VIDEO_ID" --modes dash-fixed dash-adaptive
+```
+
+Each mode starts a new player. The default sequence is direct DASH, fixed
+DASH proxy, adaptive DASH proxy, direct HLS and HLS with prefetch. Samples
+last 30 seconds after the first playback restart. Optional seeking advances
+10 seconds. Reports omit URLs and cookies. The command exits nonzero for
+missing samples, unexpected routes, reloads, wrong resolutions or incomplete
+seeks. Compare only successful runs with matching codecs and frame rates.
+Repeat in reverse order with `--modes` to check for warm cache effects.
+
+- `startup_s` starts at Lua script initialization. `seek_s` ends at playback restart.
+- `stalls` and `stall_s` sample cache pauses every 200 ms. `buffer_s` is the
+  final buffered duration. `cache_mbps`, when available, averages mpv's cache
+  read rate, which includes idle periods and is not a network speed test.
+- On POSIX, `cpu_s` and the sampled peak `sampled_rss_mib` cover the mpv
+  process alone. RSS is sampled once a second when ps is available.
+- The offline self-test uses synthetic frames. It checks collection only.
+
+### Adaptive DASH ranges
+
+Enable `--script-opts-append=http-ytproxy-adaptive-chunks=yes` to start at
+2 MiB per stream and after nonsequential reads. Fully delivered ranges
+under one second double the next size. Over three seconds or a successful
+retry halves it. Other samples leave it unchanged. The floor is 1 MiB,
+subject to the configured limit, and the ceiling is the smaller of `-r`
+and 24 MiB. Zero disables rewriting. The controller tracks eight media URI
+hashes in memory and ignores short tails and superseded responses. Delivery
+time includes downstream backpressure. HLS segments keep their own prefetch
+logic. Use the same revision of main.lua and the Rust binary.
 
 ### Script options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `http-ytproxy=no` | — | Disable the script entirely |
-| `http-ytproxy-chunk-size=<bytes>` | `10485760` | Range chunk size |
+| `http-ytproxy-chunk-size=<bytes>` | `10485760` | Fixed size or adaptive ceiling |
+| `http-ytproxy-adaptive-chunks=yes` | disabled | Adapt DASH range sizes |
 | `http-ytproxy-hls-prefetch=<count>` | `4` | Maximum adaptive lookahead (1–4). Set 0 for direct HLS playback |
 | `http-ytproxy-web-safari=no` | enabled | Leave YouTube extractor arguments alone |
 | `http-ytproxy-log-level=<level>` | `warn` | Proxy log level |
@@ -233,6 +292,7 @@ history scripts such as memo replay.
 | `-c` | `cert.pem` | CA certificate |
 | `-k` | `key.pem` | CA private key, unencrypted |
 | `-r` | `10485760` | Chunk size in bytes |
+| `--adaptive-chunks` | disabled | Adapt eligible DASH ranges up to the configured ceiling |
 | `--hls-prefetch` | `4` | Future segments per window, capped at 4. Zero disables prefetch |
 | `--ready-file` | — | File to write the bound port into once listening, or `error: <reason>` if startup fails |
 | `--generate-ca` | — | Write a new CA to `-c`/`-k` and exit |
@@ -313,4 +373,9 @@ by ftk. TLS interception is handled by [hudsucker](https://github.com/omjadas/hu
 
 For eligible Googlevideo GET requests, the proxy streams the initial 206 response immediately. On early EOF it requests only the missing bytes, up to three attempts per interrupted range with 150/300/600 ms backoff. Each continuation must match the byte interval, total length and original ETag when present. HTTP 429, redirects, mismatched responses and other permanent failures stop recovery. FFmpeg may still reconnect independently. Cookie and authorization headers disable proxy-level replay. HLS prefetch is unchanged.
 
-On macOS, a Googlevideo DASH entry with a known duration can switch to direct playback once if mpv stays paused for cache for six seconds with no playback progress or buffer growth. This reopens the current playlist entry at the sampled position. Manual pause and seeking suspend detection. F8 displays DASH · Proxy or Direct. A new playlist entry can use the proxy again.
+On macOS or with adaptive chunks enabled, six seconds of cache pause without
+progress or growth triggers one reload of the current DASH VOD at its sampled
+position. The updated mpv-config selector can prefer muxed HLS for that
+playlist ID. If the selector is missing, a manual format is active, or DASH
+is selected again, DASH plays directly. An HLS proxy failure can still fall
+back to direct HLS once. Pause and seeking suspend stall detection.
