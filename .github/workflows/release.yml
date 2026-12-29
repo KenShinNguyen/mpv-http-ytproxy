@@ -2,11 +2,15 @@
 # so install.ps1 and Update-ytproxy-M1.command can install without Rust (and, on
 # Windows, without several GB of Visual Studio C++ Build Tools). The release is a rolling one: tag "latest", whose assets are
 # replaced each time.
+#
+# A version tag (v1.2.3), pushed or created from the Releases page, gets the same
+# files attached to its own release instead, and leaves "latest" alone.
 name: Release
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   # Changes to this file are built, but not published, before they are merged.
   pull_request:
     paths: [.github/workflows/release.yml]
@@ -112,6 +116,11 @@ jobs:
             cp ../main.lua .
             sha256sum http-ytproxy-macos-arm64 main.lua > http-ytproxy-macos-arm64.sha256
             echo "macos=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            # Nothing older to stay in step with: the Windows binary still
+            # needs its script.
+            cp ../main.lua .
+            echo "::warning::No macOS build in this release."
           else
             echo "::warning::No macOS build; keeping the macOS files already in the release."
           fi
@@ -123,6 +132,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # Created from the Releases page, the release already exists; keep
+            # its title and notes. A tag pushed with git has none yet.
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+              gh release create "$GITHUB_REF_NAME" --verify-tag \
+                --title "$GITHUB_REF_NAME" --generate-notes
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            exit 0
+          fi
           notes="Built by CI from $GITHUB_SHA. install.ps1 (Windows) and Update-ytproxy-M1.command (Apple Silicon) download this when Rust is missing, or with -Prebuilt / --prebuilt."
           if gh release view latest >/dev/null 2>&1; then
             # Move the tag to this commit so the release says what it contains.
@@ -137,10 +155,10 @@ jobs:
 
   # Install from the release just published, the way a user without Rust would,
   # and check the proxy runs. Catches a broken download path or checksum before
-  # anyone else does.
+  # anyone else does. Both installers download "latest", so tags skip this.
   install-windows:
     needs: publish
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && github.ref_type != 'tag' && needs.publish.result == 'success' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -155,7 +173,7 @@ jobs:
 
   install-macos:
     needs: publish
-    if: ${{ !cancelled() && needs.publish.outputs.macos == 'true' && needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && github.ref_type != 'tag' && needs.publish.outputs.macos == 'true' && needs.publish.result == 'success' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6

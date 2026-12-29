@@ -88,6 +88,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Prebuilt
 `main.lua` comes from your checkout and the binary from the latest `main`, so
 keep the checkout on `main` and pulled; the installer warns when they differ.
 
+To publish a numbered version, create a release with a new `v*` tag (such as
+`v1.1.3`) on the Releases page, or push the tag. CI tests and builds that commit,
+then attaches the binaries, `main.lua` and checksums to the release.
+
 ### Layout
 
 mpv must load this as a **script directory**, because the binary and the CA sit
