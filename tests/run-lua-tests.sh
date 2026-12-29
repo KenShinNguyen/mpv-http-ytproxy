@@ -6,6 +6,9 @@ set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 lua=${LUA:-lua5.2}
+
+"$lua" "$repo/tests/yt_fast_test.lua" "$repo/extras/yt-fast.lua"
+
 binary="${YTPROXY_BIN:-$repo/target/release/http-ytproxy}"
 
 if [ ! -x "$binary" ]; then
