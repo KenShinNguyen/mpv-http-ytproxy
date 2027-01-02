@@ -319,8 +319,9 @@ check("fallback reported as direct", props["user-data/http-ytproxy/route"] == "d
 check("direct fallback resumes", props.start == "42")
 props["duration"], props["time-pos"], props["paused-for-cache"] = nil, nil, nil
 check("HLS: http-proxy back to unset", (props["http-proxy"] or "") == "", tostring(props["http-proxy"]))
-check("HLS: proxy CA no longer the trust store", props["tls-ca-file"] ~= INSTALL .. "/cert.pem", tostring(props["tls-ca-file"]))
-check("HLS: tls-verify still yes", props["tls-verify"] == "yes", tostring(props["tls-verify"]))
+check("HLS: tls-ca-file never written", not file_local["tls-ca-file"], tostring(props["tls-ca-file"]))
+check("HLS: verification not switched off", not file_local["tls-verify"] and props["tls-verify"] ~= "no",
+      tostring(props["tls-verify"]))
 fire("https://www.youtube.com/watch?v=x", "edl://!no_clip;%10%https://rr1.googlevideo.com/videoplayback?itag=248")
 check("next DASH file is proxied again", (props["http-proxy"] or ""):match("127%.0%.0%.1:(%d+)") ~= nil,
       tostring(props["http-proxy"]))
@@ -335,6 +336,9 @@ check("direct failure cannot loop", #commands == 2)
 props["playlist/0/id"] = 12
 fire(page, HLS_EDL:gsub("/itag/616/", "/source/yt_live_broadcast/"))
 check("macOS live still direct", props["http-proxy"] == "")
+-- mpv 0.42 passes an empty tls-ca-file to libcurl, which then opens nothing.
+check("live: TLS options left alone", not file_local["tls-ca-file"] and not file_local["tls-verify"],
+      tostring(props["tls-ca-file"]))
 fire(page, HLS_EDL)
 events["end-file"]({reason="eof"}); after_end()
 check("normal EOF ignored", #commands == 2)
@@ -357,13 +361,13 @@ tick(); clock=50; tick()
 check("DASH signals HLS preference only for current entry",props["user-data/http-ytproxy/prefer-hls"]=="13")
 check("DASH stall retries current once",#commands==3 and commands[3]=="playlist-play-index current")
 fire(page,dash_edl)
-check("DASH direct resumes and restores TLS",props.start=="64" and props["http-proxy"]=="" and props["tls-ca-file"]~=INSTALL.."/cert.pem")
+check("DASH direct resumes and restores TLS",props.start=="64" and props["http-proxy"]=="" and not file_local["tls-ca-file"])
 tick(); clock=58; tick()
 check("direct DASH cannot loop",#commands==3)
 props["playlist/0/id"]=14
 fire(page,dash_edl)
 check("new entry forgets HLS preference",props["user-data/http-ytproxy/prefer-hls"]=="")
-check("new entry restores DASH proxy",props["http-proxy"]~="")
+check("new entry restores DASH proxy",props["http-proxy"]~="" and props["tls-ca-file"]==INSTALL.."/cert.pem")
 script_opts_native = {["http-ytproxy-hls-prefetch"]="0"}
 load_script()
 props.platform="darwin"

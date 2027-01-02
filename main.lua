@@ -72,9 +72,6 @@ local starting = false
 -- cleared on end-file. A proxy that dies while this is set has to be brought
 -- back at once, not on the next file.
 local file_uses_proxy = false
--- The global values init() replaced for the current file, so
--- route_hls() can put them back.
-local saved_options = nil
 -- Bumped by every launch, so the exit callback of a proxy that has already
 -- been replaced does not act on its successor's behalf.
 local generation = 0
@@ -393,21 +390,10 @@ local function init()
         end
     end
 
-    saved_options = {
-        ["http-proxy"] = mp.get_property("http-proxy") or "",
-        ["tls-ca-file"] = mp.get_property("tls-ca-file") or "",
-        ["tls-verify"] = mp.get_property("tls-verify"),
-    }
     -- File-local: mpv restores the previous values when this file ends, so a
     -- local file, a Twitch stream or anything else played afterwards goes out
     -- directly instead of through the proxy with only its CA trusted.
     mp.set_property("file-local-options/http-proxy", proxy_url(proxy_port))
-    -- Trust the proxy's CA and keep verifying, instead of switching
-    -- verification off. Every leaf certificate the proxy mints is signed by
-    -- this CA, and while http-proxy is set all traffic goes through the proxy,
-    -- so nothing else needs the system trust store.
-    mp.set_property("file-local-options/tls-ca-file", script_dir .. "/cert.pem")
-    mp.set_property("file-local-options/tls-verify", "yes")
     file_uses_proxy = true
 
     if pending_resume and pending_resume.pos and pending_resume.path == mp.get_property("path") then
@@ -459,10 +445,23 @@ local function fallback(entry)
 end
 
 local function restore_direct()
-    for name, value in pairs(saved_options) do
-        mp.set_property("file-local-options/" .. name, value)
-    end
+    -- init() only takes files for which the user has no proxy of their own.
+    mp.set_property("file-local-options/http-proxy", "")
     file_uses_proxy = false
+end
+
+-- Trust the proxy's CA and keep verifying, instead of switching verification
+-- off. Every leaf certificate the proxy mints is signed by this CA, and while
+-- http-proxy is set all traffic goes through the proxy, so nothing else needs
+-- the system trust store.
+--
+-- Only called once the stream is known to go through the proxy, because there
+-- is no way back: an unset tls-ca-file reads as "", and writing "" is not the
+-- same as leaving it unset. mpv 0.42 hands the empty path to libcurl, which
+-- then fails every https request with "Problem with the SSL CA cert".
+local function trust_proxy()
+    mp.set_property("file-local-options/tls-ca-file", script_dir .. "/cert.pem")
+    mp.set_property("file-local-options/tls-verify", "yes")
 end
 
 local function route_stream()
@@ -474,7 +473,7 @@ local function route_stream()
         mp.set_property("user-data/http-ytproxy/prefer-hls", "")
     end
     if id ~= direct_id then direct_id = nil end
-    if not file_uses_proxy or not saved_options then return end
+    if not file_uses_proxy then return end
 
     local stream = mp.get_property("stream-open-filename") or ""
     local manifest = stream:find("manifest.googlevideo.com/api/manifest/hls", 1, true)
@@ -565,6 +564,7 @@ mp.add_hook("on_load", 11, function()
     route_stream()
     local route = "direct"
     if file_uses_proxy then
+        trust_proxy()
         if active_hls then route = "prefetch"
         elseif opts["adaptive-chunks"] then route = "adaptive"
         else route = "fixed" end
