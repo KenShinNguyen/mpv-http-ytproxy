@@ -24,11 +24,13 @@ local function load(enabled)
     package.loaded["mp.options"] = {read_options = function(o) o.enabled = enabled end}
     dofile(script)
     -- Runs one file: the options yt-dlp would get, then ytdl_hook's result.
-    function s.open(path, result, raw)
+    -- stream is what an earlier hook made of path, as protocol_hook does.
+    function s.open(path, result, raw, stream)
         s.set, s.commands = nil, {}
-        s.props = {path = path, ["ytdl-raw-options"] = raw or
+        s.props = {path = path, ["stream-open-filename"] = stream or path, ["ytdl-raw-options"] = raw or
             {["cookies-from-browser"] = "firefox", cookies = "c.txt", ["sub-lang"] = "vi.*"}}
         s.hooks[5]()
+        s.props["stream-open-filename"] = "edl://resolved" -- by ytdl_hook
         s.props[RESULT] = result
         s.hooks[12]()
         return s.set and s.set.value, #s.commands
@@ -57,13 +59,22 @@ raw, retries = s.open(yt .. "/watch?v=skipped", nil)
 check("an aborted load is not retried", raw and retries == 0)
 
 for _, url in ipairs{"https://youtu.be/abc", "https://m.youtube.com/watch?list=x&v=abc",
-        yt .. "/shorts/abc", "ytdl://" .. yt .. "/watch?v=abc"} do
+        yt .. "/shorts/abc", yt .. "/live/abc?si=x", "ytdl://" .. yt .. "/watch?v=abc"} do
     check("applies to " .. url, s.open(url, good) ~= nil)
 end
 for _, url in ipairs{yt .. "/playlist?list=PL1", yt .. "/@channel/videos", "video.mkv",
         "https://example.com/watch?v=abc", "https://example.com/?u=youtube.com/watch?v=abc"} do
     check("leaves alone " .. url, s.open(url, bad) == nil and #s.commands == 0)
 end
+-- Links from a browser arrive wrapped in mpv://.
+local wrapped = "mpv://play/aHR0cHM6Ly95b3V0dS5iZS94/?referer=eA"
+raw, retries = s.open(wrapped, good, nil, yt .. "/watch?v=dragged")
+check("applies to a browser link", raw and not raw["cookies-from-browser"] and retries == 0)
+raw, retries = s.open(wrapped, bad, nil, yt .. "/watch?v=members")
+check("browser link: failure reopens the file", raw and retries == 1)
+raw, retries = s.open(wrapped, bad, nil, yt .. "/watch?v=members")
+check("browser link: the retry keeps the cookies", raw == nil and retries == 0)
+check("browser link to another site", s.open(wrapped, good, nil, "https://example.com/v") == nil)
 check("keeps explicit extractor-args",
     s.open(yt .. "/watch?v=abc", good, {["extractor-args"] = "x"}) == nil)
 check("can be disabled", load(false).open(yt .. "/watch?v=abc", good) == nil)
