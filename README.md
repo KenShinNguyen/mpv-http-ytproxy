@@ -360,6 +360,9 @@ certificate the proxy mints is signed by that CA, and while `http-proxy` is set
 all traffic goes through the proxy, so nothing else needs the system trust
 store.
 
+Streams that bypass the proxy, such as live streams on macOS, keep mpv's own TLS
+settings untouched.
+
 Upstream connections are verified against the Mozilla root set bundled by
 webpki-roots.
 
