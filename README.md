@@ -226,12 +226,14 @@ preferences are preserved. No subscription or format is guaranteed.
 Most of the wait before a video starts is yt-dlp, not the download. The optional
 [`extras/yt-fast.lua`](extras/yt-fast.lua) asks it for the `visionos` client
 only, which needs no JavaScript challenge solving. On one Windows 10 machine
-yt-dlp went from 9.6 to 5.9 seconds, with format 616 still offered.
+yt-dlp went from 9.6 to 5.9 seconds, with format 616 still offered. On an Apple
+Silicon MacBook, a live stream that read cookies from Brave went from 12.1 to 4.1.
 
 Copy it into mpv's `scripts` directory, beside the `http-ytproxy` directory, not
 inside it. The installers do not. Delete the file to go back.
 
-- Single videos only. Playlists and channel pages keep the usual options.
+- Single videos and live streams, opened in mpv or sent from a browser through
+  `mpv://`. Playlists and channel pages keep the usual options.
 - Account cookies are left out of the first attempt, since the client cannot use
   them. If yt-dlp fails, the video is reopened once with the usual options and
   cookies, so videos that need an account take longer to open.
